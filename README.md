@@ -18,9 +18,8 @@ Production-planning agents keep a living yard schedule across docks, blocks and 
 |---|---|
 | `Architecture/Case11_Smart_Shipyard_Azure_Architecture.drawio` | Architecture diagram with English labels (the subject of this README) |
 | `Architecture/Case11_Demo_Scenario_Azure_Architecture.drawio` | The live-demo subset that this repository implements |
-| `JA/Architecture/Case11_Smart_Shipyard_Azure_Architecture_JA.drawio` | The same diagram with Japanese labels |
-| `README.md` / `JA/README_JA.md` | This document in English and Japanese |
-| `Case11_Smart_Shipyard.md` / `JA/Case11_Smart_Shipyard_JA.md` | The business case |
+| `README.md` | This document |
+| `Case11_Smart_Shipyard.md` | The business case |
 | `Specification/` | Implementation specification of the live demo |
 | `azure.yaml`, `infra/` | azd template: Bicep infrastructure and the hooks that load the mock data |
 | `src/`, `data/` | Python services and agents; synthetic mock data |
