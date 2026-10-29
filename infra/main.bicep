@@ -64,19 +64,19 @@ param existingPartnersAppIdUri string = ''
 param grantAdminConsent bool = false
 
 @description('Model of the tower `reasoning` deployment.')
-param reasoningModelName string = 'gpt-5.4-mini'
+param reasoningModelName string = 'gpt-6.1-sol'
 
 @description('Model version of the tower `reasoning` deployment.')
-param reasoningModelVersion string = '2026-03-17'
+param reasoningModelVersion string = '2026-09-29'
 
 @description('Capacity of the tower `reasoning` deployment (K TPM).')
 param reasoningModelCapacity int = 10
 
 @description('Model of the tower and enclave `small` deployments.')
-param smallModelName string = 'gpt-5.4-nano'
+param smallModelName string = 'gpt-6-luna'
 
 @description('Model version of the tower and enclave `small` deployments.')
-param smallModelVersion string = '2026-03-17'
+param smallModelVersion string = '2026-09-22'
 
 @description('Capacity of the tower `small` deployment (K TPM).')
 param smallModelCapacity int = 30

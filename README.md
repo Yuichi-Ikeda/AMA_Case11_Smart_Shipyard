@@ -78,7 +78,7 @@ Every service uses the shared domain core `src/shared/shipyard_common`.
 
 - **Azure role:** *Owner* on the subscription, or *Contributor* plus *User Access Administrator*, because the template creates role assignments.
 - **App registrations:** permission to create Entra app registrations. This is the tenant setting *Users can register applications* or the *Application Developer* role. Without it, use `ENTRA_MODE=existing` (below).
-- **Model quota:** quota for `gpt-5.4-mini` and `gpt-5.4-nano` (`GlobalStandard`) in the target region. The `preprovision` hook checks model availability and quota before any resource is created.
+- **Model quota:** quota for `gpt-6.1-sol` and `gpt-6-luna` (`GlobalStandard`) in the target region. The `preprovision` hook checks model availability and quota before any resource is created.
 - **Tools:**
   - [Azure Developer CLI](https://aka.ms/azd) 1.25.0 or later.
   - Python 3.12 or later.
@@ -124,8 +124,8 @@ Set these with `azd env set <NAME> <value>` before `azd up`. To change them late
 | `LLM_MODE` | `online` | `offline` replaces every model call with deterministic templates. The numbers do not change. |
 | `ENTRA_MODE` | `create` | `existing` uses app registrations that an administrator prepared. Set them in `EXISTING_{API,UI,ENCLAVE,TOOLS,PARTNERS}_CLIENT_ID` and `EXISTING_{...}_APP_ID_URI`. `postprovision` then prints the remaining checklist (Specification/08-infrastructure.md §6). |
 | `GRANT_ADMIN_CONSENT` | `false` | `true` grants tenant-wide consent for the UI app. Use it when user consent is disabled or when on-behalf-of (OBO) token exchange fails with `AADSTS65001`. Needs *Privileged Role Administrator* or *Cloud Application Administrator*. |
-| `REASONING_MODEL_NAME` / `_VERSION` / `_CAPACITY` | `gpt-5.4-mini` / `2026-03-17` / `10` | `reasoning` deployment: the decision briefing. |
-| `SMALL_MODEL_NAME` / `_VERSION` / `_CAPACITY` | `gpt-5.4-nano` / `2026-03-17` / `30` | `small` deployment: option narratives, run summary and warm-up. The enclave uses the same model. |
+| `REASONING_MODEL_NAME` / `_VERSION` / `_CAPACITY` | `gpt-6.1-sol` / `2026-09-29` / `10` | `reasoning` deployment: the decision briefing. |
+| `SMALL_MODEL_NAME` / `_VERSION` / `_CAPACITY` | `gpt-6-luna` / `2026-09-22` / `30` | `small` deployment: option narratives, run summary and warm-up. The enclave uses the same model. |
 | `ENCLAVE_MODEL_CAPACITY` | `10` | Capacity of the enclave `small` deployment (change summary). |
 | `MODEL_SKU_NAME` | `GlobalStandard` | Deployment type of every model deployment. |
 | `APIM_PUBLISHER_EMAIL` | `noreply@example.com` | Publisher e-mail of API Management. |

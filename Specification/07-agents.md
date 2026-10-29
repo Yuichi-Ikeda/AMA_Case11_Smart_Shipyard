@@ -461,7 +461,7 @@ text = (await asyncio.wait_for(agent.run(facts_json), timeout=settings.llm_timeo
 
 - Verified: a `base_url` ending in `/openai/v1/` makes the framework use `AsyncOpenAI` with an Entra token provider and no `api-version`.
 - `max_tokens` is sent as `max_completion_tokens`, and `reasoning_effort` is passed through.
-- GPT-5-family deployments reject custom `temperature`, so it must not be set.
+- Reasoning deployments (GPT-5 family and later) can reject a custom `temperature`, so it must not be set.
 - The model outputs are not deterministic. Only the numbers must be (NFR-02).
 
 **Narration rule (numbers check).** These rules apply to every model output in the tower:

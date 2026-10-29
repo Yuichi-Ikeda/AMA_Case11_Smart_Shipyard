@@ -54,19 +54,19 @@
       "value": "${GRANT_ADMIN_CONSENT=false}"
     },
     "reasoningModelName": {
-      "value": "${REASONING_MODEL_NAME=gpt-5.4-mini}"
+      "value": "${REASONING_MODEL_NAME=gpt-6.1-sol}"
     },
     "reasoningModelVersion": {
-      "value": "${REASONING_MODEL_VERSION=2026-03-17}"
+      "value": "${REASONING_MODEL_VERSION=2026-09-29}"
     },
     "reasoningModelCapacity": {
       "value": "${REASONING_MODEL_CAPACITY=10}"
     },
     "smallModelName": {
-      "value": "${SMALL_MODEL_NAME=gpt-5.4-nano}"
+      "value": "${SMALL_MODEL_NAME=gpt-6-luna}"
     },
     "smallModelVersion": {
-      "value": "${SMALL_MODEL_VERSION=2026-03-17}"
+      "value": "${SMALL_MODEL_VERSION=2026-09-22}"
     },
     "smallModelCapacity": {
       "value": "${SMALL_MODEL_CAPACITY=30}"

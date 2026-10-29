@@ -78,8 +78,8 @@ Modules that create Graph resources start with `extension microsoftGraphV1`. `bi
 | `existingApiClientId`, `existingUiClientId`, `existingEnclaveClientId`, `existingToolsClientId`, `existingPartnersClientId` | string | `''` | `${EXISTING_<X>_CLIENT_ID=}` | Only with `entraMode=existing` (§6) |
 | `existingApiAppIdUri`, `existingUiAppIdUri`, `existingEnclaveAppIdUri`, `existingToolsAppIdUri`, `existingPartnersAppIdUri` | string | `''` | `${EXISTING_<X>_APP_ID_URI=}` | Only with `entraMode=existing` (§6) |
 | `grantAdminConsent` | bool | `false` | `${GRANT_ADMIN_CONSENT=false}` | Creates tenant-wide delegated grants (§5.4); needs an admin |
-| `reasoningModelName` / `reasoningModelVersion` / `reasoningModelCapacity` | string / string / int | `gpt-5.4-mini` / `2026-03-17` / `10` | `${REASONING_MODEL_NAME=gpt-5.4-mini}` … | Tower `reasoning` deployment (§3.4) |
-| `smallModelName` / `smallModelVersion` / `smallModelCapacity` | string / string / int | `gpt-5.4-nano` / `2026-03-17` / `30` | `${SMALL_MODEL_NAME=gpt-5.4-nano}` … | Tower `small` deployment |
+| `reasoningModelName` / `reasoningModelVersion` / `reasoningModelCapacity` | string / string / int | `gpt-6.1-sol` / `2026-09-29` / `10` | `${REASONING_MODEL_NAME=gpt-6.1-sol}` … | Tower `reasoning` deployment (§3.4) |
+| `smallModelName` / `smallModelVersion` / `smallModelCapacity` | string / string / int | `gpt-6-luna` / `2026-09-22` / `30` | `${SMALL_MODEL_NAME=gpt-6-luna}` … | Tower `small` deployment |
 | `enclaveModelCapacity` | int | `10` | `${ENCLAVE_MODEL_CAPACITY=10}` | Enclave `small` deployment (same model as tower `small`) |
 | `modelSkuName` | string | `GlobalStandard` | `${MODEL_SKU_NAME=GlobalStandard}` | Deployment SKU of all three deployments |
 | `apimPublisherEmail` | string | `noreply@example.com` | `${APIM_PUBLISHER_EMAIL=noreply@example.com}` | Required by APIM |
@@ -209,9 +209,9 @@ Model deployments:
 
 | Deployment | Account | Model (`format: OpenAI`) | SKU | Capacity (K TPM) | Used by |
 |---|---|---|---|---|---|
-| `reasoning` | tower | `gpt-5.4-mini`, version `2026-03-17` | `GlobalStandard` | 10 | Decision briefing (risk) |
-| `small` | tower | `gpt-5.4-nano`, version `2026-03-17` | `GlobalStandard` | 30 | Option narratives (risk), run summary (orchestrator), warm-up |
-| `small` | enclave | `gpt-5.4-nano`, version `2026-03-17` | `GlobalStandard` | 10 | Enclave change summary (design agent) |
+| `reasoning` | tower | `gpt-6.1-sol`, version `2026-09-29` | `GlobalStandard` | 10 | Decision briefing (risk) |
+| `small` | tower | `gpt-6-luna`, version `2026-09-22` | `GlobalStandard` | 30 | Option narratives (risk), run summary (orchestrator), warm-up |
+| `small` | enclave | `gpt-6-luna`, version `2026-09-22` | `GlobalStandard` | 10 | Enclave change summary (design agent) |
 
 - Every deployment sets `versionUpgradeOption: 'NoAutoUpgrade'` and `raiPolicyName: 'shipyard-guardrail'`.
 - Deployments of one account are serialised (`@batchSize(1)`) and depend on the guardrail policy.
@@ -795,7 +795,7 @@ Not verifiable without a subscription. Each is covered by a cloud validation in 
 
 | Risk | Validation | Fallback |
 |---|---|---|
-| `gpt-5.4-*` models or quota not available in the region | preprovision check, VAL-C01 | Set `SMALL_MODEL_*` / `REASONING_MODEL_*` to an available GPT model, or `LLM_MODE=offline` (templates) |
+| `gpt-6.1-sol` / `gpt-6-luna` models or quota not available in the region | preprovision check, VAL-C01 | Set `SMALL_MODEL_*` / `REASONING_MODEL_*` to an available GPT model, or `LLM_MODE=offline` (templates) |
 | The APIM allowlist expression does not compile, or differs from `allowlist.violations()` | VAL-C02 allowlist cases | Fix the expression; the partner app's own allowlist check (06 §8.3) still protects the boundary |
 | OBO consent error `AADSTS65001` | VAL-C03 | `GRANT_ADMIN_CONSENT=true` (§5.4) |
 | Tenant policy blocks custom identifier URIs or app creation | VAL-C01 | `entraMode=existing` (§6) |
