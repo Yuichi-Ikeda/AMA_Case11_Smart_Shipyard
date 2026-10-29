@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from types import ModuleType
 
@@ -32,6 +34,17 @@ GUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 # GUID literals that are not role definitions: Microsoft Graph's application ID and its delegated User.Read scope.
 NON_ROLE_GUIDS = {"00000003-0000-0000-c000-000000000000", "e1fe6dd8-ba31-4d61-89e7-88639da4683d"}
 COMMON_SETTINGS = {"APPLICATIONINSIGHTS_CONNECTION_STRING", "AZURE_TENANT_ID", "AZURE_CLIENT_ID"}
+# Reserved words of Azure resource names, as the azd preflight check `reserved_resource_names` applies them (08 §2.2).
+RESERVED_NAMES = frozenset(
+    "ACCESS APP_BROWSERS APP_CODE APP_DATA APP_GLOBALRESOURCES APP_LOCALRESOURCES APP_THEMES APP_WEBREFERENCES "
+    "AZURE BING BIZSPARK BIZTALK CORTANA DIRECTX DOTNET DYNAMICS EXCEL EXCHANGE FOREFRONT GROOVE HOLOLENS HYPERV "
+    "KINECT LYNC MSDN O365 OFFICE OFFICE365 ONEDRIVE ONENOTE OUTLOOK POWERPOINT SHAREPOINT SKYPE VISIO VISUALSTUDIO "
+    "WEB.CONFIG XBOX".split()
+)
+RESERVED_SUBSTRINGS = ("MICROSOFT", "WINDOWS")
+RESERVED_PREFIX = "LOGIN"
+RESOURCE = re.compile(r"^resource \w+ '(?P<type>[^'@]+)@[^']+' = (?P<value>.*)$", re.MULTILINE)
+BLOCK_END = re.compile(r"^[}\]]", re.MULTILINE)
 
 
 def _main() -> str:
@@ -49,6 +62,21 @@ def _diagnostics(output: str) -> list[str]:
 def _bicep(*args: str) -> subprocess.CompletedProcess[str]:
     assert BICEP is not None
     return subprocess.run([BICEP, *args], capture_output=True, text=True, timeout=600, check=False)
+
+
+def _restore_or_skip() -> None:
+    restore = _bicep("restore", str(MAIN_BICEP))
+    if restore.returncode != 0:
+        pytest.skip(f"the Microsoft Graph extension cannot be restored (offline?): {restore.stderr.strip()[:300]}")
+
+
+def _reserved_words(name: str) -> list[str]:
+    """Reserved words in the last segment of a resource name (``<parent>/<child>``), as azd reports them."""
+    segment = name.rsplit("/", 1)[-1].upper()
+    if segment in RESERVED_NAMES:
+        return [segment]
+    words = [RESERVED_PREFIX] if segment.startswith(RESERVED_PREFIX) else []
+    return words + [word for word in RESERVED_SUBSTRINGS if word in segment]
 
 
 def _spec_outputs() -> list[str]:
@@ -87,9 +115,7 @@ def _azd_variable(parameter: str) -> str:
 @pytest.mark.skipif(BICEP is None, reason="the Bicep CLI is not installed")
 def test_bicep_build_and_lint_report_no_diagnostics() -> None:
     """Covers: DEP-02, CON-04 (VAL-S01)."""
-    restore = _bicep("restore", str(MAIN_BICEP))
-    if restore.returncode != 0:
-        pytest.skip(f"the Microsoft Graph extension cannot be restored (offline?): {restore.stderr.strip()[:300]}")
+    _restore_or_skip()
 
     build = _bicep("build", str(MAIN_BICEP), "--stdout", "--no-restore")
     lint = _bicep("lint", str(MAIN_BICEP), "--no-restore")
@@ -102,6 +128,56 @@ def test_bicep_build_and_lint_report_no_diagnostics() -> None:
     assert template["$schema"].endswith("/subscriptionDeploymentTemplate.json#")
     assert list(template["outputs"]) == _spec_outputs()
     assert '"microsoftGraphV1"' in build.stdout  # the Entra application modules use the Graph extension
+
+
+@pytest.mark.skipif(BICEP is None, reason="the Bicep CLI is not installed")
+def test_predicted_resource_names_pass_the_azd_reserved_name_check(tmp_path: Path) -> None:
+    """Covers: DEP-01, DEP-02 (VAL-S01, VAL-C01)."""
+    _restore_or_skip()
+    # As azd's preflight does: the resolved parameters in a temporary .bicepparam file, then `bicep snapshot`.
+    parameters = tmp_path / "preflight.bicepparam"
+    parameters.write_text(
+        f"using '{Path(os.path.relpath(MAIN_BICEP, tmp_path)).as_posix()}'\n"
+        "param environmentName = 'shipyard'\n"
+        "param location = 'japaneast'\n"
+        f"param principalId = '{uuid.uuid4()}'\n",
+        encoding="utf-8",
+    )
+
+    snapshot = _bicep("snapshot", str(parameters), "--subscription-id", str(uuid.uuid4()), "--location", "japaneast")
+
+    assert snapshot.returncode == 0, snapshot.stdout + snapshot.stderr
+    resources = json.loads((tmp_path / "preflight.snapshot.json").read_text(encoding="utf-8"))["predictedResources"]
+    names = {f"{resource['type']} {resource.get('name')}": resource.get("name") or "" for resource in resources}
+    assert "Microsoft.Sql/servers/firewallRules" in {resource["type"] for resource in resources}
+    # Names that are still expressions (the guid() names of role assignments) are skipped, as azd does.
+    violations = {key: _reserved_words(name) for key, name in names.items() if not name.startswith("[")}
+    assert {key: words for key, words in violations.items() if words} == {}
+
+
+def test_declared_resource_names_contain_no_reserved_words() -> None:
+    """Covers: DEP-01, DEP-02 (VAL-S01, VAL-C01)."""
+    literals: dict[str, str] = {}
+    for path in bicep_files():
+        text = path.read_text(encoding="utf-8")
+        # Resources that the template creates; `existing` references are not matched.
+        for declaration in RESOURCE.finditer(text):
+            if declaration.group("type").startswith("Microsoft.Graph/"):
+                continue  # Graph objects have no ARM resource name
+            value = declaration.group("value")
+            end = BLOCK_END.search(text, declaration.end())
+            assert value.endswith(("{", "[")) and end, f"{path.name}: {declaration.group()}"
+            body = text[declaration.end() : end.start()]
+            # A multi-line `[ for ...: {` loop indents the resource body one level deeper.
+            indent = "    " if value == "[" else "  "
+            name = re.search(rf"^{indent}name: (.+)$", body, re.MULTILINE)
+            assert name, f"{path.name}: {declaration.group()} has no name"
+            if name.group(1).startswith("'"):
+                # An interpolation stands for unknown text; the literal parts alone must not be reserved words.
+                literals[f"{path.name}: {name.group(1)}"] = re.sub(r"\$\{[^}]*\}", "-", name.group(1).strip("'"))
+
+    assert "sql.bicep: 'AllowAzureServices'" in literals
+    assert {where: _reserved_words(literal) for where, literal in literals.items() if _reserved_words(literal)} == {}
 
 
 def test_bicepconfig_is_the_specified_configuration() -> None:

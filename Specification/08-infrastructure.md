@@ -116,6 +116,8 @@ Capacities are in thousands of tokens per minute. Every default can be changed w
 
 Container app names are ≤ 32 characters (`ca-design-agent-` + 13 = 29).
 
+No resource name contains a word that Azure reserves for resource names ([reserved resource name errors](https://learn.microsoft.com/azure/azure-resource-manager/templates/error-reserved-resource-name)): `MICROSOFT` or `WINDOWS` anywhere, `LOGIN` at the start, or a whole name such as `AZURE` or `OFFICE`. The azd preflight check `reserved_resource_names` applies these rules to the last name segment of every resource that `bicep snapshot` predicts, and warns that the deployment will fail.
+
 ### 2.3 Tags
 
 - Every resource group and resource: `azd-env-name: <environmentName>` and `solution: smart-shipyard-case11`.
@@ -186,7 +188,7 @@ Each container: `partitionKey: { paths: [pk], kind: 'Hash', version: 2 }`, defau
 **Azure SQL** (`Microsoft.Sql/servers@2023-08-01`, `servers/databases@2023-08-01`):
 
 - Server: `minimalTlsVersion: '1.2'`, `publicNetworkAccess: Enabled`, `administrators: { administratorType: 'ActiveDirectory', azureADOnlyAuthentication: true, login: <deployer UPN or 'azd-deployer'>, sid: principalId, tenantId: tenant().tenantId, principalType: principalType }`. No SQL login exists (SEC-01).
-- Firewall rule `AllowAllWindowsAzureIps` (`0.0.0.0`–`0.0.0.0`) so the Flex function app can connect. The deployer's client IP gets a temporary rule from the postprovision hook only (§10.2).
+- Firewall rule `AllowAzureServices` (`0.0.0.0`–`0.0.0.0`) so the Flex function app can connect. The range, not the name, allows connections from Azure. The portal's name `AllowAllWindowsAzureIps` is not used because it contains the reserved word `WINDOWS` (§2.2). The deployer's client IP gets a temporary rule from the postprovision hook only (§10.2).
 - Database `shipyard-ledger`: `sku: { name: 'Basic', tier: 'Basic' }`, `maxSizeBytes: 2147483648`, `zoneRedundant: false`. The ledger table and database user are created by the hook ([05 §3](05-data-model-and-mock-data.md#3-ledger-azure-sql)).
 
 **AI Search** (`Microsoft.Search/searchServices@2025-05-01`): `sku: basic`, `replicaCount: 1`, `partitionCount: 1`, `disableLocalAuth: true` (no `authOptions`), `semanticSearch: free`, `publicNetworkAccess: enabled`. The index is created by the hook ([05 §4](05-data-model-and-mock-data.md#4-knowledge-index-azure-ai-search)).
@@ -789,6 +791,7 @@ Verified in this repository's toolchain:
 - The Graph Bicep syntax of §5: applications, service principals, `appRoleAssignedTo`, nested `federatedIdentityCredentials` and `oauth2PermissionGrants`.
 - `deployer()` (`objectId`, `userPrincipalName`, `tenantId`).
 - The azd `azure.yaml` schema fields of §10.1, the Python hook executor and the hook working directories (azd 1.37.1).
+- The resource names that `bicep snapshot` predicts pass azd's reserved-name preflight check (§2.2).
 - `mssql-python` 1.16 `token_provider=` with an `azure-identity` credential.
 
 Not verifiable without a subscription. Each is covered by a cloud validation in [12-validation.md](12-validation.md) and a fallback:

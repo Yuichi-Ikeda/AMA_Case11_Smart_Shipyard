@@ -41,10 +41,11 @@ resource server 'Microsoft.Sql/servers@2023-08-01' = {
   }
 }
 
-// Lets the Flex Consumption function app (no fixed outbound IP) reach the server.
+// Lets the Flex Consumption function app (no fixed outbound IP) reach the server. The 0.0.0.0 range, not the name,
+// allows connections from Azure; the portal's name AllowAllWindowsAzureIps contains the reserved word WINDOWS (08 §2.2).
 resource allowAzure 'Microsoft.Sql/servers/firewallRules@2023-08-01' = {
   parent: server
-  name: 'AllowAllWindowsAzureIps'
+  name: 'AllowAzureServices'
   properties: {
     startIpAddress: '0.0.0.0'
     endIpAddress: '0.0.0.0'
