@@ -29,7 +29,7 @@ def violations(body: Any, body_bytes: int | None = None) -> list[str]:
         return ["$ (body too large)"]
     if not isinstance(body, dict):
         return ["$ (not a JSON object)"]
-    found: list[str] = []
+    found = _extra(body, rules["jsonRpcFields"], "$")
     method = body.get("method")
     if method not in rules["jsonRpcMethods"]:
         found.append(f"$.method ({method})")

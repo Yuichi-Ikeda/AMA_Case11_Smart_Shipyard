@@ -531,6 +531,7 @@ Both templates are XML files loaded with `loadTextContent()`. Bicep substitutes 
 
 | Token | Value |
 |---|---|
+| `__ALLOWED_TOP__` | `jsonRpcFields` (`jsonrpc`, `id`, `method`, `params`) |
 | `__ALLOWED_METHODS__` | `jsonRpcMethods` |
 | `__ALLOWED_PARAMS__` | `paramsFields` |
 | `__ALLOWED_MESSAGE__` | `messageFields` |
@@ -590,7 +591,7 @@ Allowlist expression rules. They mirror `allowlist.violations()` exactly; VAL-U0
 
 1. The raw body (`context.Request.Body.As<string>(preserveContent: true)`) is longer than `__MAX_BODY_BYTES__` → `$` (body too large).
 2. The body is not a JSON object → `$`.
-3. Top-level keys must be in `{jsonrpc, id, method, params}`, and `method` must be in `__ALLOWED_METHODS__`.
+3. Top-level keys must be in `__ALLOWED_TOP__` (`jsonrpc`, `id`, `method`, `params`; violations such as `$.contactEmail` come first, in sorted order), and `method` must be in `__ALLOWED_METHODS__`.
 4. Keys of `params` must be in `__ALLOWED_PARAMS__`. Keys of `params.message` must be in `__ALLOWED_MESSAGE__`. Each element of `params.message.parts` may only have keys in `__ALLOWED_PART__`.
 5. Each `parts[i].data` may only have keys in `__ALLOWED_WP__`. `data.window` may only have keys in `__ALLOWED_WINDOW__`. `data.quantities` may only have keys in `__ALLOWED_QUANTITIES__`.
 6. The first violation is returned as a JSON path such as `$.params.message.parts[0].data.contactEmail`.

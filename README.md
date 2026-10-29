@@ -16,11 +16,221 @@ Production-planning agents keep a living yard schedule across docks, blocks and 
 
 | File | Contents |
 |---|---|
-| `Case11_Smart_Shipyard_Azure_Architecture.drawio` | Architecture diagram with English labels (the subject of this README) |
-| `Case11_Smart_Shipyard_Azure_Architecture_JA.drawio` | The same diagram with Japanese labels |
-| `README.md` / `README_JA.md` | This document in English and Japanese |
+| `Architecture/Case11_Smart_Shipyard_Azure_Architecture.drawio` | Architecture diagram with English labels (the subject of this README) |
+| `Architecture/Case11_Demo_Scenario_Azure_Architecture.drawio` | The live-demo subset that this repository implements |
+| `JA/Architecture/Case11_Smart_Shipyard_Azure_Architecture_JA.drawio` | The same diagram with Japanese labels |
+| `README.md` / `JA/README_JA.md` | This document in English and Japanese |
+| `Case11_Smart_Shipyard.md` / `JA/Case11_Smart_Shipyard_JA.md` | The business case |
+| `Specification/` | Implementation specification of the live demo |
+| `azure.yaml`, `infra/` | azd template: Bicep infrastructure and the hooks that load the mock data |
+| `src/`, `data/` | Python services and agents; synthetic mock data |
+| `evals/`, `scripts/`, `tests/`, `.github/workflows/ci.yml` | Evaluations, local runner, rehearsal, tests and CI |
 
 Open the `.drawio` files with draw.io Desktop, the Draw.io Integration extension for Visual Studio Code, or app.diagrams.net.
+
+## Live demo: deploy and run
+
+This repository also contains a deployable, minimum-footprint implementation of the live demo *"From change order to commit"*:
+
+1. A presenter injects a design change order.
+2. The agents replan the affected hull in about two minutes.
+3. A planner commits one of three ranked recovery options with their own token.
+4. The commit is written to a tamper-evident SQL ledger.
+
+- **Diagram:** `Architecture/Case11_Demo_Scenario_Azure_Architecture.drawio`
+- **Specification:** [`Specification/`](Specification/)
+
+All data is synthetic. Numbers (days, costs, adherence) come from deterministic code; the models only explain, summarise and screen text.
+
+### What is deployed
+
+`azd up` creates three resource groups and seven services.
+
+| Service (`azure.yaml`) | Code | Hosting | Resource group |
+|---|---|---|---|
+| `ui`: control-tower UI. A FastAPI backend-for-frontend plus a single-page app, with Entra sign-in and the presenter panel. | `src/ui` | Container Apps | `rg-<env>-tower` |
+| `orchestrator`: control-tower workflow (Microsoft Agent Framework). Hosts the Delivery Risk, Skill & Safety Sequencing, Yard Schedule and Subcontractor Negotiation agents. | `src/orchestrator` | Container Apps | `rg-<env>-tower` |
+| `solver`: constraint solver (OR-Tools CP-SAT). | `src/solver` | Container Apps | `rg-<env>-tower` |
+| `yard-tools`: yard tools MCP server. Simulates MES, 4D planning and permit-to-work. | `src/yard_tools` | Functions (Flex Consumption) | `rg-<env>-tower` |
+| `commit-api`: Schedule Commit API. Accepts only the planner's delegated token and writes the SQL ledger. | `src/commit_api` | Functions (Flex Consumption) | `rg-<env>-tower` |
+| `design-agent`: Design-Change Impact Agent (L4, read-only, A2A). | `src/design_change_agent` | Container Apps | `rg-<env>-enclave` |
+| `partners`: three mock subcontractor agents over A2A (A Welding, B Painting, C Outfitting). | `src/partners` | Container Apps (own environment) | `rg-<env>-partners` |
+
+`infra/main.bicep` also provisions:
+
+- **Models and AI:**
+  - Foundry with `reasoning` and `small` model deployments and Prompt Shields.
+  - A separate Foundry resource in the enclave.
+  - AI Search for the knowledge index.
+- **Data:**
+  - Cosmos DB (serverless) for operational data.
+  - Azure SQL for the append-only ledger.
+  - Enclave Blob Storage.
+- **Gateway:** API Management Basic v2 as the A2A gateway, with the work-package allowlist policy.
+- **Platform:** Container Registry, Key Vault, Log Analytics and Application Insights.
+- **Identity:**
+  - One managed identity per service and agent.
+  - The five Entra app registrations, created with the Microsoft Graph Bicep extension.
+
+Every service uses the shared domain core `src/shared/shipyard_common`.
+
+### Prerequisites
+
+- **Azure role:** *Owner* on the subscription, or *Contributor* plus *User Access Administrator*, because the template creates role assignments.
+- **App registrations:** permission to create Entra app registrations. This is the tenant setting *Users can register applications* or the *Application Developer* role. Without it, use `ENTRA_MODE=existing` (below).
+- **Model quota:** quota for `gpt-5.4-mini` and `gpt-5.4-nano` (`GlobalStandard`) in the target region. The `preprovision` hook checks model availability and quota before any resource is created.
+- **Tools:**
+  - [Azure Developer CLI](https://aka.ms/azd) 1.25.0 or later.
+  - Python 3.12 or later.
+
+  You don't need the Azure CLI. You don't need Docker either, because images build remotely in Azure Container Registry. The one exception: azd falls back to a local Docker build when ACR Tasks are blocked.
+
+### Deploy
+
+```bash
+azd auth login
+azd env new shipyard-demo              # environment name: at most 20 characters
+azd env set AZURE_LOCATION japaneast   # any region that offers every service and both models
+azd up
+```
+
+`azd up` runs these steps:
+
+1. **`infra/hooks/preprovision.py`** validates the environment and registers the resource providers. It checks model availability and quota, and warns about soft-deleted resources left behind by an earlier `azd down` without `--purge`.
+2. **Provisioning** deploys `infra/main.bicep` at subscription scope.
+3. **`infra/hooks/postprovision.py`** loads the mock data:
+
+   | Target | Source |
+   |---|---|
+   | Cosmos DB | `data/seed` |
+   | Enclave Blob Storage | `data/enclave` |
+   | AI Search index `shipyard-knowledge` | `data/knowledge` |
+   | SQL ledger schema | `data/sql/001_ledger.sql`, plus the database user of the Commit API identity |
+
+   For the SQL step, the hook opens a temporary firewall rule for your public IP. It retries for up to 10 minutes while data-plane role assignments propagate. The hook is idempotent; re-run it with `azd hooks run postprovision`.
+4. **Deployment:**
+   - The five container images build in ACR.
+   - The two function apps deploy with a remote build. Their `prepackage` hook (`scripts/vendor_shared.py`) vendors `shipyard_common`; for the Commit API it also vendors `data/seed`.
+
+The hook prints the demo URL. You can also get it with `azd env get-value UI_URL`. After a code change, run `azd deploy` (or `azd deploy <service>`).
+
+### Configuration
+
+Set these with `azd env set <NAME> <value>` before `azd up`. To change them later, run `azd provision` again.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AZURE_LOCATION` | prompted | Region of all resources (the specification assumes `japaneast`). |
+| `LLM_MODE` | `online` | `offline` replaces every model call with deterministic templates. The numbers do not change. |
+| `ENTRA_MODE` | `create` | `existing` uses app registrations that an administrator prepared. Set them in `EXISTING_{API,UI,ENCLAVE,TOOLS,PARTNERS}_CLIENT_ID` and `EXISTING_{...}_APP_ID_URI`. `postprovision` then prints the remaining checklist (Specification/08-infrastructure.md §6). |
+| `GRANT_ADMIN_CONSENT` | `false` | `true` grants tenant-wide consent for the UI app. Use it when user consent is disabled or when on-behalf-of (OBO) token exchange fails with `AADSTS65001`. Needs *Privileged Role Administrator* or *Cloud Application Administrator*. |
+| `REASONING_MODEL_NAME` / `_VERSION` / `_CAPACITY` | `gpt-5.4-mini` / `2026-03-17` / `10` | `reasoning` deployment: the decision briefing. |
+| `SMALL_MODEL_NAME` / `_VERSION` / `_CAPACITY` | `gpt-5.4-nano` / `2026-03-17` / `30` | `small` deployment: option narratives, run summary and warm-up. The enclave uses the same model. |
+| `ENCLAVE_MODEL_CAPACITY` | `10` | Capacity of the enclave `small` deployment (change summary). |
+| `MODEL_SKU_NAME` | `GlobalStandard` | Deployment type of every model deployment. |
+| `APIM_PUBLISHER_EMAIL` | `noreply@example.com` | Publisher e-mail of API Management. |
+| `AZURE_PRINCIPAL_TYPE` | `User` | Use `ServicePrincipal` when a pipeline deploys. The deployer then receives no app roles. |
+
+### Run the demo
+
+1. **Sign in.** Open `UI_URL` and sign in. The deploying user already holds the `Planner` and `SafetyOfficer` app roles. Assign those roles to other presenters on the `shipyard-ui` and `shipyard-api` enterprise applications.
+2. **Warm up.** A few minutes before the audience arrives, press **Warm up** in the presenter panel. It checks every component and model deployment and reports each one.
+3. **Start a run.** Pick a change order and press **Start run**:
+   - **`CO-117`, the main storyline.** Hull `H-2601` turns red. The partners renegotiate over A2A, and SUB-C's off-contract offer and injected instruction are rejected. Hot work without a valid permit is held. Three ranked options then appear. Approve one with your own token: the ledger entry appears and the hull turns green or amber.
+   - **`CO-118`, the backup storyline.** Same flow, with 5 days at risk.
+   - **`CO-119`, no recovery needed.** Schedule float absorbs the change: no negotiation and no decision.
+4. **Issue permits (optional).** A safety officer can issue a hot-work permit in the **Permits to work** panel. Agents can only read permits.
+5. **Reset between runs.** Press **Reset demo** before each new scenario. A commit changes the current yard schedule, and the documented results of every scenario assume the seed state. Reset re-seeds Cosmos DB; ledger rows are never deleted.
+
+### Tear down
+
+```bash
+azd down --purge --force
+```
+
+This deletes the three resource groups and purges Key Vault, the Foundry resources and API Management. In `create` mode, the `postdown` hook then deletes and permanently removes the Entra applications. If that fails, the hook prints the manual steps and never blocks teardown.
+
+Approximate fixed costs while deployed are about USD 150/month for API Management Basic v2 and about USD 75/month for AI Search Basic. The other resources are consumption-based or small; Specification/08-infrastructure.md §11 has the details.
+
+### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `preprovision` reports that a model or quota is missing | Set `SMALL_MODEL_*` / `REASONING_MODEL_*` to a GPT model that is available in the region, choose another region, or set `LLM_MODE=offline`. |
+| The commit fails with `AADSTS65001` (consent required) | `azd env set GRANT_ADMIN_CONSENT true`, then `azd provision`. |
+| The tenant blocks app registrations or custom identifier URIs | `ENTRA_MODE=existing` (see Configuration). |
+| `postprovision` fails with HTTP 403 after the retries | Role assignments are still propagating. Run `azd hooks run postprovision` again. |
+| Warm-up or the first run reports component errors right after `azd up` | The services start before their data-plane role assignments take effect; that can take a few minutes. Wait, then press **Warm up** again. |
+| A hook fails with `ModuleNotFoundError` (for example `azure.identity`) | azd runs the Python hooks with the active virtual environment, if there is one. Run `deactivate` so that azd creates `infra/hooks/hooks_env` from `infra/hooks/requirements.txt`, or install `requirements-dev.txt` into the active environment. |
+| `preprovision` warns about soft-deleted resources | Purge them, or use a new environment name. |
+
+### Run locally (no Azure)
+
+Every service also runs on your machine with local JSON state, offline templates instead of models, and a dev sign-in.
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+
+python scripts/run_local.py --change-order CO-117 --approve OPT-1   # one in-process run, about 10 s
+python scripts/run_local.py --change-order CO-117                   # pause at the planner decision ...
+python scripts/run_local.py --run-id <run-id> --reject              # ... and resume it from the checkpoint
+python scripts/run_local.py --serve --reset                         # every service over HTTP; open http://127.0.0.1:8000
+```
+
+**Ports and state:**
+
+- `--serve` starts the UI on port 8000 and these services:
+
+  | Service | Port |
+  |---|---|
+  | Design agent | 8081 |
+  | Partners | 8082 |
+  | Solver | 8083 |
+  | Yard tools | 8084 |
+  | Commit API | 8085 |
+  | Orchestrator | 8088 |
+
+- `--port-offset N` shifts every port.
+- `--reset` restores the seed state.
+
+**Environment variables:**
+
+| Variable | Default |
+|---|---|
+| `LLM_MODE` | `offline` |
+| `DATA_BACKEND` | `local` |
+| `AUTH_MODE` | `dev` |
+| `LOCAL_STATE_DIR` | `.local/state` |
+| `SHIPYARD_DATA_DIR` | `data` |
+
+### Tests and quality gates
+
+The same gates run in CI (`.github/workflows/ci.yml`):
+
+```bash
+ruff check . && ruff format --check .
+python -m pytest                                  # unit, golden-scenario, integration and infrastructure tests
+python scripts/spec_traceability.py --strict      # every requirement is covered by a test (Specification/02)
+bicep build infra/main.bicep --stdout > /dev/null && bicep lint infra/main.bicep
+```
+
+Each test's docstring names the requirements and validations it covers, for example `"""Covers: FR-08, NFR-02 (VAL-U07)."""`.
+
+### Evaluations, rehearsal and cloud validation
+
+The commands below run in-process (offline) by default. Add `--base-url` to target a running stack: `http://127.0.0.1:8000` from `--serve`, or the Azure `UI_URL`. Against Azure, sign in with a browser or with `--device-code`, or pass `--token`. The signed-in user needs the `Planner` role.
+
+```bash
+python -m evals.run_evals                                  # five scenarios; checks the run invariants, writes JSON + Markdown
+python -m evals.run_evals --repeat 3 --baseline <report.json>   # determinism against an earlier report
+python scripts/rehearse.py --runs 20 --base-url "$(azd env get-value UI_URL)" --warmup \
+    --price small=<usd-in>/<usd-out> --price reasoning=<usd-in>/<usd-out>   # success rate, p95 and cost per replan
+
+SHIPYARD_E2E=1 SHIPYARD_BASE_URL="$(azd env get-value UI_URL)" python -m pytest tests/e2e -m azure -s   # cloud end-to-end check
+```
+
+The `--price` values are USD per million input/output tokens of each model deployment. They can also come from `SHIPYARD_TOKEN_PRICES`.
 
 ## 1. Scenario at a glance
 
@@ -205,4 +415,4 @@ Icons come from the Azure icon library built into draw.io. On-premises systems a
 - [What is Azure IoT Operations?](https://learn.microsoft.com/en-us/azure/iot-operations/overview-iot-operations)
 - [Azure architecture icons](https://learn.microsoft.com/en-us/azure/architecture/icons/)
 
-_Last updated: 2026-10-26_
+_Last updated: 2026-10-29_
