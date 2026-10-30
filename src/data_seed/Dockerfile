@@ -1,5 +1,5 @@
-# Data seeding job (component C23): runs as a Container Apps job inside the tower and enclave networks, where the
-# data services are reachable only through their private endpoints. Build context: repository root.
+# Data seeding job (component C23): runs as a Container Apps job in the tower and enclave environments and reaches the
+# data services with its managed identity through their network security perimeters. Build context: repository root.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

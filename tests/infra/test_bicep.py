@@ -161,7 +161,14 @@ def test_predicted_resource_names_pass_the_azd_reserved_name_check(tmp_path: Pat
     }
     types = {resource["type"] for resource in resources}
     assert "Microsoft.Sql/servers/firewallRules" not in types, "the SQL server has no public endpoint (SEC-10)"
-    assert {"Microsoft.Network/privateEndpoints", "Microsoft.Network/privateDnsZones", "Microsoft.App/jobs"} <= types
+    assert {
+        "Microsoft.Network/privateEndpoints",
+        "Microsoft.Network/privateDnsZones",
+        "Microsoft.Network/networkSecurityPerimeters",
+        "Microsoft.Network/networkSecurityPerimeters/resourceAssociations",
+        "Microsoft.App/jobs",
+    } <= types
+    assert "Microsoft.Network/publicIPAddresses" not in types, "a public IP is often forbidden by Azure Policy"
     # Names that are still expressions (the guid() names of role assignments) are skipped, as azd does.
     violations = {key: _reserved_words(name) for key, name in names.items() if not name.startswith("[")}
     assert {key: words for key, words in violations.items() if words} == {}
@@ -436,12 +443,13 @@ AZURE_CLOUD_SUFFIXES = {
     "${environment().suffixes.storage}": "core.windows.net",
     "${environment().suffixes.sqlServerHostname}": ".database.windows.net",
 }
-PRIVATE_MODULES = {
-    "cosmos-<token>": "tower/cosmos.bicep",
-    "sql-<token>": "tower/sql.bicep",
-    "kv-<token>": "tower/keyvault.bicep",
-    "st<token>": "tower/function-storage.bicep",
-    "stenc<token>": "enclave/storage.bicep",
+# Data services of 08 §3.10: module file and the symbol of its module in main.bicep (enclave.bicep for stenc).
+DATA_SERVICES = {
+    "st<token>": ("tower/function-storage.bicep", "functionStorage"),
+    "cosmos-<token>": ("tower/cosmos.bicep", "cosmos"),
+    "sql-<token>": ("tower/sql.bicep", "sql"),
+    "kv-<token>": ("tower/keyvault.bicep", "keyVault"),
+    "stenc<token>": ("enclave/storage.bicep", "storage"),
 }
 SUBNET = re.compile(
     r"\{ name: '(?P<name>[\w-]+)', addressPrefix: '(?P<prefix>[\d./]+)'(?:, delegation: '(?P<delegation>[\w./]+)')? \}"
@@ -479,88 +487,115 @@ def _spec_subnets(cell: str) -> dict[str, tuple[ipaddress.IPv4Network, str | Non
     return subnets
 
 
-def test_data_services_are_reached_only_through_private_endpoints() -> None:
+def _access_paths() -> dict[str, tuple[str, set[str], str | None]]:
+    """08 §3.10 access paths: resource -> (publicNetworkAccess, private endpoint sub-resources, perimeter)."""
+    paths: dict[str, tuple[str, set[str], str | None]] = {}
+    for row in table_rows(spec_section("#### Access paths")):
+        perimeter = backticked(row[3])
+        paths[backticked(row[0])[0]] = (
+            backticked(row[1])[0],
+            set(backticked(row[2])),
+            perimeter[0] if perimeter else None,
+        )
+    return paths
+
+
+def test_data_services_have_no_open_public_access() -> None:
     """Covers: SEC-10, SEC-05, SEC-01 (VAL-S01, VAL-C02)."""
-    main = _main()
     everything = "\n".join(path.read_text(encoding="utf-8") for path in bicep_files())
-    assert "firewallRules" not in everything, "no SQL firewall rule: the server has no public endpoint"
-    assert "virtualNetworkPeerings" not in everything, "the tower and enclave networks are not connected"
+    assert "firewallRules" not in everything, "no SQL firewall rule: the perimeter and the private endpoint decide"
 
-    specified: dict[str, set[str]] = {}
-    zones: dict[str, set[str]] = {"tower": set(), "enclave": set()}
-    for row in table_rows(spec_section("#### Private endpoints")):
-        resource = backticked(row[0])[0]
-        specified[resource] = set(backticked(row[1]))
-        zones[row[3].strip()].update(backticked(row[2]))
-    assert set(specified) == set(PRIVATE_MODULES)
-    for resource, module in PRIVATE_MODULES.items():
-        text = _module_text(module)
-        assert "publicNetworkAccess: 'Disabled'" in text and "'Enabled'" not in text, module
-        assert "module privateEndpoint" in text or "module privateEndpoints" in text, module
-        assert _group_ids(text) == specified[resource], module
-    for storage in ("tower/function-storage.bicep", "enclave/storage.bicep"):
-        assert "defaultAction: 'Deny'" in _module_text(storage) and "bypass: 'None'" in _module_text(storage)
+    paths = _access_paths()
+    assert set(paths) == set(DATA_SERVICES)
+    for resource, (access, groups, perimeter) in paths.items():
+        text = _module_text(DATA_SERVICES[resource][0])
+        assert re.findall(r"publicNetworkAccess: '(\w+)'", text) == [access] and "'Enabled'" not in text, resource
+        assert access == ("SecuredByPerimeter" if perimeter else "Disabled"), resource
+        assert _group_ids(text) == groups, resource
+        assert ("module privateEndpoint" in text) == bool(groups), resource
+    storage = _module_text("tower/function-storage.bicep")
+    assert "defaultAction: 'Deny'" in storage and "bypass: 'None'" in storage, "the host storage denies all but PEs"
 
+
+def test_function_apps_reach_their_private_endpoints_through_the_tower_network() -> None:
+    """Covers: SEC-10, SEC-09, NFR-04 (VAL-S01, VAL-C02)."""
+    main = _main()
+    network = bicep_block(main, "module towerNetwork '")
+    (row,) = table_rows(spec_section("#### Virtual network"))
+    assert backticked(row[0]) == ["vnet-tower-<token>"] and "name: 'vnet-tower-${resourceToken}'" in network
+    space = ipaddress.IPv4Network(re.search(r"addressPrefix: '([\d./]+)'\n", network).group(1))
+    subnets = _subnets(network)
+    assert ipaddress.IPv4Network(backticked(row[1])[0]) == space
+    assert _spec_subnets(row[2]) == subnets
+    assert all(subnet.subnet_of(space) for subnet, _ in subnets.values())
+    prefixes = [subnet for subnet, _ in subnets.values()]
+    assert not any(a.overlaps(b) for i, a in enumerate(prefixes) for b in prefixes[i + 1 :])
+    assert subnets["snet-private-endpoints"][1] is None, "private endpoints need an undelegated subnet"
+    functions = subnets["snet-functions"]
+    assert functions[1] == "Microsoft.App/environments" and functions[0].prefixlen <= 26, "two Flex apps share it"
+    for module in ("yardTools", "commitApi"):
+        assert "virtualNetworkSubnetId: subnetIds['snet-functions']" in bicep_block(main, f"module {module} '")
+    assert "virtualNetworkSubnetId: virtualNetworkSubnetId" in _module_text("tower/function-app.bicep")
+    users = [path.name for path in bicep_files() if "/virtual-network.bicep'" in path.read_text(encoding="utf-8")]
+    assert users == ["main.bicep"], "the tower network is the only network"
+
+    zones = {backticked(row[0])[0]: backticked(row[1])[0] for row in table_rows(spec_section("#### Private DNS zones"))}
     zone_names = {
         key: _zone_name(value)
         for key, value in re.findall(
             r"^  (\w+): ('[^']+')$", bicep_block(main, "var privateDnsZoneNames"), re.MULTILINE
         )
     }
-    assert set(zone_names.values()) == zones["tower"]
-    enclave = _module_text("enclave/enclave.bicep")
-    enclave_zone = re.search(r"^var blobDnsZoneName = ('[^']+')$", enclave, re.MULTILINE)
-    assert enclave_zone and {_zone_name(enclave_zone.group(1))} == zones["enclave"]
-    for module, keys in {
-        "keyVault": ["vault"],
-        "cosmos": ["cosmos"],
-        "sql": ["sql"],
-        "functionStorage": ["blob", "queue", "table"],
-    }.items():
-        block = bicep_block(main, f"module {module} '")
-        assert "subnetIds['snet-private-endpoints']" in block, module
-        assert {key for key in zone_names if f"privateDnsZoneNames.{key}]" in block} == set(keys), module
-    assert "privateEndpointSubnetId: network.outputs.subnetIds['snet-private-endpoints']" in enclave
+    assert set(zone_names.values()) == set(zones.values())
+    for resource, (_, groups, _) in _access_paths().items():
+        module, symbol = DATA_SERVICES[resource]
+        if module.startswith("enclave/"):
+            assert not groups, "the enclave has no network"
+            continue
+        block = bicep_block(main, f"module {symbol} '")
+        assert ("subnetIds['snet-private-endpoints']" in block) == bool(groups), resource
+        used = {zone_names[key] for key in zone_names if f"privateDnsZoneNames.{key}]" in block}
+        assert used == {zones[group] for group in groups}, resource
 
 
-def test_apps_reach_the_private_endpoints_through_their_networks() -> None:
-    """Covers: SEC-10, SEC-09, SEC-05, NFR-04 (VAL-S01, VAL-C02)."""
-    main = _main()
-    enclave = _module_text("enclave/enclave.bicep")
-    networks = {
-        "tower": (bicep_block(main, "module towerNetwork '"), "vnet-tower-"),
-        "enclave": (bicep_block(enclave, "module network '"), "vnet-enclave-"),
-    }
-    spec_rows = {backticked(row[0])[0]: row for row in table_rows(spec_section("#### Virtual networks"))}
-    spaces = []
-    for label, (block, prefix) in networks.items():
-        space = ipaddress.IPv4Network(re.search(r"addressPrefix: '([\d./]+)'\n", block).group(1))
-        subnets = _subnets(block)
-        row = spec_rows[f"{prefix}<token>"]
-        assert ipaddress.IPv4Network(backticked(row[1])[0]) == space, label
-        assert _spec_subnets(row[2]) == subnets, label
-        assert all(subnet.subnet_of(space) for subnet, _ in subnets.values()), label
-        prefixes = [subnet for subnet, _ in subnets.values()]
-        assert not any(a.overlaps(b) for i, a in enumerate(prefixes) for b in prefixes[i + 1 :]), label
-        assert subnets["snet-private-endpoints"][1] is None, "private endpoints need an undelegated subnet"
-        assert subnets["snet-apps"][1] == "Microsoft.App/environments" and subnets["snet-apps"][0].prefixlen <= 27
-        spaces.append(space)
-    assert not spaces[0].overlaps(spaces[1])
-
-    functions = _subnets(networks["tower"][0])["snet-functions"]
-    assert functions[1] == "Microsoft.App/environments" and functions[0].prefixlen <= 26, "two Flex apps share it"
-    for module in ("yardTools", "commitApi"):
-        assert "virtualNetworkSubnetId: subnetIds['snet-functions']" in bicep_block(main, f"module {module} '")
-    assert "virtualNetworkSubnetId: virtualNetworkSubnetId" in _module_text("tower/function-app.bicep")
-    assert "infrastructureSubnetId: subnetIds['snet-apps']" in bicep_block(main, "module towerEnv '")
-    assert "infrastructureSubnetId: network.outputs.subnetIds['snet-apps']" in bicep_block(
-        enclave, "module containerEnv '"
+def test_container_apps_reach_the_data_services_through_network_security_perimeters() -> None:
+    """Covers: SEC-10, SEC-05, SEC-09 (VAL-S01, VAL-C02)."""
+    everything = "\n".join(path.read_text(encoding="utf-8") for path in bicep_files())
+    assert "vnetConfiguration" not in everything and "infrastructureSubnetId" not in everything, (
+        "no Container Apps environment joins a network: it would create a public IP"
     )
-    partners_env = bicep_block(_module_text("partners/partners.bicep"), "module containerEnv '")
-    assert "infrastructureSubnetId" not in partners_env, "the partner app reaches no private resource"
-    environment = _module_text("shared/container-env.bicep")
-    assert "infrastructureSubnetId: infrastructureSubnetId" in environment
-    assert "internal: false" in environment, "external ingress stays public; internal ingress stays internal (SEC-09)"
+    assert "internal: false" not in everything
+
+    perimeter = _module_text("shared/network-perimeter.bicep")
+    assert "name: 'data'" in perimeter and "name: 'subscription'" in perimeter
+    assert "direction: 'Inbound'" in perimeter and "id: subscription().id" in perimeter
+    assert "addressPrefixes" not in perimeter and "Outbound" not in perimeter
+    assert re.findall(r"accessMode: '(\w+)'", perimeter) == ["Enforced"]
+
+    blocks = {
+        "nsp-tower-<token>": (bicep_block(_main(), "module towerPerimeter '"), "nsp-tower-${resourceToken}"),
+        "nsp-enclave-<token>": (
+            bicep_block(_module_text("enclave/enclave.bicep"), "module perimeter '"),
+            "nsp-enclave-${resourceToken}",
+        ),
+    }
+    symbols = {symbol: resource for resource, (_, symbol) in DATA_SERVICES.items()}
+    members: dict[str, str] = {}
+    rows = table_rows(spec_section("#### Network security perimeters"))
+    assert {backticked(row[0])[0] for row in rows} == set(blocks)
+    for row in rows:
+        name = backticked(row[0])[0]
+        block, bicep_name = blocks[name]
+        assert f"name: '{bicep_name}'" in block, name
+        tokens = backticked(row[2])
+        specified = dict(zip(tokens[0::2], tokens[1::2], strict=True))
+        declared = {
+            symbols[symbol]: key
+            for key, symbol in re.findall(r"^      (\w+): (\w+)\.outputs\.id$", block, re.MULTILINE)
+        }
+        assert declared == specified, name
+        members.update(dict.fromkeys(declared, name))
+    assert members == {resource: path[2] for resource, path in _access_paths().items() if path[2]}
 
 
 def test_seeding_jobs_replace_the_deployer_on_private_data() -> None:

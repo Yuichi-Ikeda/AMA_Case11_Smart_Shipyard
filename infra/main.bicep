@@ -133,7 +133,6 @@ var privateDnsZoneNames = {
   queue: 'privatelink.queue.${environment().suffixes.storage}'
   sql: 'privatelink${environment().suffixes.sqlServerHostname}'
   table: 'privatelink.table.${environment().suffixes.storage}'
-  vault: 'privatelink.vaultcore.azure.net'
 }
 
 resource towerRg 'Microsoft.Resources/resourceGroups@2024-11-01' = {
@@ -170,8 +169,8 @@ module identities 'modules/identity/identities.bicep' = {
 
 var ids = identities.outputs.identities
 
-// Tower network (08 §3.10, SEC-10): the Container Apps environment and the function apps reach the data services
-// only through private endpoints.
+// Tower network (08 §3.10, SEC-10): the function apps reach their host storage, Cosmos DB and SQL through private
+// endpoints. The Container Apps environments stay outside any network (a network would add a public IP).
 module towerNetwork 'modules/shared/virtual-network.bicep' = {
   name: 'tower-network'
   scope: towerRg
@@ -181,9 +180,8 @@ module towerNetwork 'modules/shared/virtual-network.bicep' = {
     name: 'vnet-tower-${resourceToken}'
     addressPrefix: '10.10.0.0/16'
     subnets: [
-      { name: 'snet-apps', addressPrefix: '10.10.0.0/23', delegation: 'Microsoft.App/environments' }
-      { name: 'snet-functions', addressPrefix: '10.10.2.0/26', delegation: 'Microsoft.App/environments' }
-      { name: 'snet-private-endpoints', addressPrefix: '10.10.3.0/26' }
+      { name: 'snet-functions', addressPrefix: '10.10.0.0/26', delegation: 'Microsoft.App/environments' }
+      { name: 'snet-private-endpoints', addressPrefix: '10.10.1.0/26' }
     ]
     privateDnsZoneNames: map(items(privateDnsZoneNames), zone => zone.value)
   }
@@ -228,8 +226,6 @@ module keyVault 'modules/tower/keyvault.bicep' = {
     resourceToken: resourceToken
     tags: tags
     negotiationPrincipalId: ids['agent-negotiation'].principalId
-    privateEndpointSubnetId: subnetIds['snet-private-endpoints']
-    privateDnsZoneId: privateDnsZoneIds[privateDnsZoneNames.vault]
   }
 }
 
@@ -315,7 +311,22 @@ module towerEnv 'modules/shared/container-env.bicep' = {
     name: 'cae-tower-${resourceToken}'
     logAnalyticsWorkspaceName: monitoring.outputs.workspaceName
     logAnalyticsResourceGroupName: towerRg.name
-    infrastructureSubnetId: subnetIds['snet-apps']
+  }
+}
+
+// SEC-10: the orchestrator and the tower seeding job reach Cosmos DB, SQL and Key Vault through this perimeter.
+module towerPerimeter 'modules/shared/network-perimeter.bicep' = {
+  name: 'tower-perimeter'
+  scope: towerRg
+  params: {
+    location: location
+    tags: tags
+    name: 'nsp-tower-${resourceToken}'
+    members: {
+      cosmos: cosmos.outputs.id
+      sql: sql.outputs.id
+      vault: keyVault.outputs.id
+    }
   }
 }
 

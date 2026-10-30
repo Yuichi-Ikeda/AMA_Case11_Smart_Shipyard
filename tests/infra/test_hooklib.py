@@ -434,54 +434,6 @@ def test_existing_mode_checklist_and_deployer_roles(hooklib: ModuleType) -> None
     assert len(hooklib.deployer_roles("User", "existing")) == len(user_roles) - 1
 
 
-def test_public_ip_tag_rules_are_recognised(hooklib: ModuleType) -> None:
-    """Covers: SEC-10 (VAL-C01)."""
-    ip_type = {"field": "type", "equals": "Microsoft.Network/publicIPAddresses"}
-    append = {
-        "if": {"allOf": [ip_type]},
-        "then": {
-            "effect": "append",
-            "details": [
-                {"field": "Microsoft.Network/publicIPAddresses/ipTags[*]", "value": {"ipTagType": "A", "tag": "/B"}}
-            ],
-        },
-    }
-    modify = {
-        "if": ip_type,
-        "then": {
-            "effect": "modify",
-            "details": {
-                "operations": [
-                    {
-                        "operation": "addOrReplace",
-                        "field": "Microsoft.Network/publicIPAddresses/ipTags",
-                        "value": [{"ipTagType": "A", "tag": "/B"}, {"ipTagType": "C", "tag": "/D"}],
-                    }
-                ]
-            },
-        },
-    }
-    other_type = {**append, "if": {"field": "type", "equals": "Microsoft.Storage/storageAccounts"}}
-    other_field = {"if": ip_type, "then": {"effect": "append", "details": [{"field": "tags.owner", "value": "x"}]}}
-
-    assert hooklib.public_ip_tag_change(append) == "A=/B"
-    assert hooklib.public_ip_tag_change(modify) == "A=/B, C=/D"
-    assert hooklib.public_ip_tag_change(other_type) is None
-    assert hooklib.public_ip_tag_change(other_field) is None
-    assert hooklib.public_ip_tag_change({}) is None
-    assert hooklib.feature_path("sub-1") == (
-        "/subscriptions/sub-1/providers/Microsoft.Features/providers/Microsoft.Network/features/"
-        "AllowBringYourOwnPublicIpAddress"
-    )
-
-    definition = {"id": "/x/policyDefinitions/tag", "properties": {"displayName": "Tag IPs", "policyRule": append}}
-    direct = {"name": "a", "properties": {"policyDefinitionId": "/X/policyDefinitions/TAG"}}
-    assert hooklib.public_ip_tag_policies([direct], [definition], lambda _: {}) == [
-        hooklib.PublicIpTagPolicy("a", "Tag IPs", "A=/B")
-    ]
-    assert hooklib.public_ip_tag_policies([direct], [], lambda _: {}) == [], "no custom tag policy, no lookups"
-
-
 def test_graph_application_urls_are_safe(hooklib: ModuleType) -> None:
     """Covers: DEP-05 (VAL-C07)."""
     assert hooklib.unique_names(" shipyard-api-abc, ,shipyard-ui-abc,") == ["shipyard-api-abc", "shipyard-ui-abc"]

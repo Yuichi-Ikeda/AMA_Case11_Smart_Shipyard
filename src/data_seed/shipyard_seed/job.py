@@ -7,9 +7,10 @@
 - ``enclave`` (``caj-seed-enclave``, identity ``id-seed-enclave``): upload the enclave documents that the postdeploy
   hook passes in ``SEED_ENCLAVE_DOCUMENTS`` (``documents.py``).
 
-The data services have no public endpoint; the job reaches them through their private endpoints. Each step retries
-for up to 10 minutes while data-plane role assignments propagate, logs one line ``[seed] <step>: <result>`` and the
-process exits non-zero when a step fails, so the job execution fails and the hook reports it.
+The data services have no open public endpoint: their network security perimeters admit only managed identities of
+this subscription, so the job reaches them with its own identity (08 §3.10). Each step retries for up to 10 minutes
+while data-plane role assignments and perimeter associations take effect, logs one line ``[seed] <step>: <result>``
+and the process exits non-zero when a step fails, so the job execution fails and the hook reports it.
 """
 
 from __future__ import annotations
@@ -35,12 +36,14 @@ TOWER_SETTINGS: tuple[str, ...] = (
     "COMMIT_API_CLIENT_ID",
 )
 ENCLAVE_SETTINGS: tuple[str, ...] = ("AZURE_CLIENT_ID", "ENCLAVE_BLOB_ENDPOINT", documents.ENVIRONMENT_VARIABLE)
-# Messages of failures that end once role assignments, the SQL administrator or the database are ready. mssql-python
-# reports SQLSTATE texts and the server message, not the SQL error number: a login failure (18456) arrives as
-# "Driver Error: Invalid authorization specification; DDBC Error: [Microsoft][SQL Server]Login failed for user ...".
+# Messages of failures that end once role assignments, perimeter associations, the SQL administrator or the database
+# are ready. mssql-python reports SQLSTATE texts and the server message, not the SQL error number: a login failure
+# (18456) arrives as "Driver Error: Invalid authorization specification; DDBC Error: [Microsoft][SQL Server]Login failed
+# for user ...". Cosmos DB and Storage reject requests outside the perimeter with HTTP 403.
 _TRANSIENT_MESSAGES = (
     "Login failed for user",  # 18456: the Microsoft Entra administrator is not effective yet
-    "Invalid authorization specification",  # SQLSTATE 28000 of the same failure
+    "network security perimeter denied",  # 42118: the perimeter association is not effective yet
+    "Invalid authorization specification",  # SQLSTATE 28000 of the same failures
     "is not currently available",  # 40613: the database is starting
     "AuthorizationPermissionMismatch",
     "AuthorizationFailure",
@@ -70,7 +73,7 @@ def status_code_of(error: BaseException) -> int | None:
 
 
 def is_retryable(error: BaseException) -> bool:
-    """HTTP 401/403 while data-plane roles propagate, or an SQL login/database that is not ready yet."""
+    """HTTP 401/403 while data-plane roles or perimeter associations propagate, or an SQL login/database not ready."""
     if status_code_of(error) in (401, 403):
         return True
     text = str(error)

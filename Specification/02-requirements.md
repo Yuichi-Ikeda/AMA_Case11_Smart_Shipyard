@@ -58,13 +58,13 @@ Priority: **M** = must (demo fails without it), **S** = should, **C** = could.
 | SEC-07 | M | Prompt-injection defence: screened partner text is treated as data, flagged text is quarantined, and model deployments use a guardrail (RAI) policy with jailbreak and indirect-attack filters. | VAL-U04, VAL-C02 |
 | SEC-08 | M | Yard tools exposed over MCP are read-only, and the MCP endpoint requires authentication. | VAL-U14, VAL-C02 |
 | SEC-09 | M | The solver and (when on Container Apps) the Orchestrator have internal-only ingress. The Design-Change Impact Agent accepts only tokens issued to the Orchestrator identity. | VAL-C02 |
-| SEC-10 | M | Private data plane: Cosmos DB, Azure SQL, Key Vault and the storage accounts have public network access disabled and are reached only through private endpoints from the tower and enclave virtual networks, which are not connected. No SQL firewall rule exists; seeding runs inside the networks and the deployer has no data-plane access to these services. | VAL-S01, VAL-C02 |
+| SEC-10 | M | Private data plane: Cosmos DB, Azure SQL, Key Vault and the storage accounts have no open public network access. The function apps reach them through private endpoints in the tower virtual network; all other access goes through network security perimeters in enforced mode that admit only managed identities of the subscription, with separate perimeters for the tower and the enclave. No SQL firewall rule and no public IP address exist; the seeding jobs seed the data with their own identities and the deployer has no data-plane access to these services. | VAL-S01, VAL-C02 |
 
 ## 4. Data requirements
 
 | ID | Pri | Requirement | Validated by |
 |---|---|---|---|
-| DATA-01 | M | Synthetic seed data in `data/` is loaded idempotently by `azd up`: the `postprovision` hook loads AI Search; the data seeding jobs, which the `data-seed` postdeploy hook starts inside the virtual networks, load Cosmos DB and enclave Blob Storage and create the SQL ledger schema and database users. | VAL-C01, VAL-I03 |
+| DATA-01 | M | Synthetic seed data in `data/` is loaded idempotently by `azd up`: the `postprovision` hook loads AI Search; the data seeding jobs, which the `data-seed` postdeploy hook starts, load Cosmos DB and enclave Blob Storage and create the SQL ledger schema and database users. | VAL-C01, VAL-I03 |
 | DATA-02 | M | Reset restores the baseline schedule and permits and keeps all ledger rows and proposals. | VAL-U11 |
 | DATA-03 | M | The ledger table is an append-only SQL ledger table. Rows are keyed by `RunId`, carry the approver identity and `TraceId`, and include a SHA-256 hash of the canonical payload. | VAL-U10, VAL-C08 |
 | DATA-04 | M | The welder roster contains only pseudonymised IDs (`W-0xx`), certifications and availability — no names or personal data. | VAL-U05 |

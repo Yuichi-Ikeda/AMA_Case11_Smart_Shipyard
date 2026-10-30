@@ -16,7 +16,7 @@ Tool versions used to verify the templates: Bicep CLI **0.48.1**, azd **1.37.1**
 | `infra/modules/identity/entra-apps.bicep` | The five Entra applications, service principals, app-role assignments, federated credential (§5) |
 | `infra/modules/tower/monitoring.bicep` | Log Analytics workspace and Application Insights |
 | `infra/modules/tower/registry.bicep` | Container registry + `AcrPull`/`AcrPush` assignments |
-| `infra/modules/tower/keyvault.bicep` | Key Vault (RBAC mode), private endpoint |
+| `infra/modules/tower/keyvault.bicep` | Key Vault (RBAC mode) |
 | `infra/modules/tower/cosmos.bicep` | Cosmos DB account, database, containers, data-plane role assignments, private endpoint |
 | `infra/modules/tower/sql.bicep` | Logical server (Entra-only, administrator `id-seed-tower`), ledger database, private endpoint |
 | `infra/modules/tower/search.bicep` | AI Search service and role assignments |
@@ -26,15 +26,16 @@ Tool versions used to verify the templates: Bicep CLI **0.48.1**, azd **1.37.1**
 | `infra/modules/tower/policies/partner-agent-card.xml` | Policy template of the `get-agent-card` operation (backend auth, URL rewrite) |
 | `infra/modules/tower/function-storage.bicep` | Storage account for the Functions hosts and deployment packages, private endpoints (`blob`, `queue`, `table`) |
 | `infra/modules/tower/function-app.bicep` | One Flex Consumption plan + function app (used twice) |
-| `infra/modules/shared/container-env.bicep` | Container Apps managed environment (used for all three RGs; tower and enclave in their virtual networks) |
+| `infra/modules/shared/container-env.bicep` | Container Apps managed environment (used for all three RGs, none in a virtual network) |
 | `infra/modules/shared/container-app.bicep` | Container app with the azd image-upsert pattern (§3.5) |
 | `infra/modules/shared/container-job.bicep` | Manually triggered Container Apps job with the azd image-upsert pattern (§3.11) |
-| `infra/modules/shared/virtual-network.bicep` | Virtual network, subnets, private DNS zones and their links (§3.10) |
+| `infra/modules/shared/virtual-network.bicep` | Tower virtual network, subnets, private DNS zones and their links (§3.10) |
 | `infra/modules/shared/private-endpoint.bicep` | Private endpoint with its private DNS zone group (§3.10) |
+| `infra/modules/shared/network-perimeter.bicep` | Network security perimeter with its profile, inbound access rule and enforced resource associations (§3.10) |
 | `infra/modules/shared/role-assignment.bicep` | Generic RG-scoped role assignment helper (cross-RG assignments) |
-| `infra/modules/enclave/storage.bicep` | Enclave storage account, blob containers, role assignments, private endpoint |
+| `infra/modules/enclave/storage.bicep` | Enclave storage account, blob containers, role assignments |
 | `infra/modules/enclave/foundry.bicep` | Enclave Foundry resource, project, guardrail policy, `small` deployment |
-| `infra/modules/enclave/enclave.bicep` | Enclave RG composition: network, storage, Foundry, environment, `design-agent` app, enclave seeding job |
+| `infra/modules/enclave/enclave.bicep` | Enclave RG composition: storage and its network security perimeter, Foundry, environment, `design-agent` app, enclave seeding job |
 | `infra/modules/partners/partners.bicep` | Partner RG composition: environment, `partners` app, Easy Auth `authConfigs` |
 | `infra/hooks/preprovision.py`, `postprovision.py`, `postdeploy.py`, `postdown.py`, `requirements.txt` | azd hooks (§10.2) |
 | `src/data_seed/Dockerfile`, `requirements.txt` | Image of the data seeding jobs, package `shipyard_seed` (§3.11) |
@@ -116,8 +117,9 @@ Capacities are in thousands of tokens per minute. Every default can be changed w
 | | `ca-design-agent-<token>` | enclave |
 | | `ca-partners-<token>` | partners |
 | Enclave storage | `stenc<token>` | enclave |
-| Virtual networks | `vnet-tower-<token>`, `vnet-enclave-<token>` (§3.10) | tower / enclave |
-| Private endpoints | `pe-<resource name>-<sub-resource>`, for example `pe-sql-<token>-sqlserver` | tower / enclave |
+| Virtual network | `vnet-tower-<token>` (§3.10) | tower |
+| Private endpoints | `pe-<resource name>-<sub-resource>`, for example `pe-sql-<token>-sqlserver` | tower |
+| Network security perimeters | `nsp-tower-<token>`, `nsp-enclave-<token>` (profile `data`, §3.10) | tower / enclave |
 | Container Apps jobs | `caj-seed-tower-<token>` | tower |
 | | `caj-seed-enclave-<token>` | enclave |
 | Entra applications (`uniqueName`) | `shipyard-api-<token>`, `shipyard-ui-<token>`, `shipyard-enclave-<token>`, `shipyard-tools-<token>`, `shipyard-partners-<token>` | tenant |
@@ -164,14 +166,14 @@ One user-assigned identity per agent and service (SEC-02, [09 §2](09-security-a
 | Log Analytics | `Microsoft.OperationalInsights/workspaces@2025-02-01` | `sku: PerGB2018`, `retentionInDays: 30` |
 | Application Insights | `Microsoft.Insights/components@2020-02-02` | `kind: web`, `Application_Type: web`, `WorkspaceResourceId: <log>`. Local authentication stays enabled: the connection string is an identifier, not a credential (09 §6). |
 | Container registry | `Microsoft.ContainerRegistry/registries@2025-04-01` | `sku: Basic`, `adminUserEnabled: false`, `anonymousPullEnabled: false` |
-| Key Vault | `Microsoft.KeyVault/vaults@2024-11-01` | `sku: standard`, `enableRbacAuthorization: true`, `enableSoftDelete: true`, `softDeleteRetentionInDays: 7`, purge protection not set (so `azd down --purge` can purge it), `publicNetworkAccess: Disabled`, private endpoint `vault` (§3.10). APIM writes the partner keys through ARM (control plane), which the network rules do not affect. |
+| Key Vault | `Microsoft.KeyVault/vaults@2024-11-01` | `sku: standard`, `enableRbacAuthorization: true`, `enableSoftDelete: true`, `softDeleteRetentionInDays: 7`, purge protection not set (so `azd down --purge` can purge it), `publicNetworkAccess: SecuredByPerimeter`, member `vault` of `nsp-tower` (§3.10). APIM writes the partner keys through ARM (control plane), which the perimeter does not affect. |
 
 ### 3.3 Data services (tower)
 
 **Cosmos DB** (`Microsoft.DocumentDB/databaseAccounts@2025-04-15`):
 
 - `kind: GlobalDocumentDB`, `capabilities: [{ name: 'EnableServerless' }]`, one location (`isZoneRedundant: false`), `consistencyPolicy: Session`.
-- `disableLocalAuth: true`, `disableKeyBasedMetadataWriteAccess: true`, `minimalTlsVersion: Tls12`, `publicNetworkAccess: Disabled`; private endpoint `Sql` (§3.10).
+- `disableLocalAuth: true`, `disableKeyBasedMetadataWriteAccess: true`, `minimalTlsVersion: Tls12`, `publicNetworkAccess: SecuredByPerimeter`; private endpoint `Sql` and member `cosmos` of `nsp-tower` (§3.10).
 - SQL database `shipyard`; containers created by Bicep from one array that must equal `store.CONTAINERS` (VAL-U11 parses it). Write it exactly in this form in `cosmos.bicep`:
 
 ```bicep
@@ -197,8 +199,8 @@ Each container: `partitionKey: { paths: [pk], kind: 'Hash', version: 2 }`, defau
 
 **Azure SQL** (`Microsoft.Sql/servers@2023-08-01`, `servers/databases@2023-08-01`):
 
-- Server: `minimalTlsVersion: '1.2'`, `publicNetworkAccess: Disabled`, `administrators: { administratorType: 'ActiveDirectory', azureADOnlyAuthentication: true, login: <id-seed-tower name>, sid: <id-seed-tower client ID>, tenantId: tenant().tenantId, principalType: 'Application' }`. Azure SQL identifies an application, here a managed identity, by its application (client) ID. No SQL login exists (SEC-01).
-- No firewall rule: the server has no public endpoint. The commit API and the tower seeding job connect through the private endpoint `sqlServer` (§3.10) with the unchanged host name `<server>.database.windows.net`, which the private DNS zone resolves to the endpoint.
+- Server: `minimalTlsVersion: '1.2'`, `publicNetworkAccess: SecuredByPerimeter`, `administrators: { administratorType: 'ActiveDirectory', azureADOnlyAuthentication: true, login: <id-seed-tower name>, sid: <id-seed-tower client ID>, tenantId: tenant().tenantId, principalType: 'Application' }`. Azure SQL identifies an application, here a managed identity, by its application (client) ID. No SQL login exists (SEC-01).
+- Private endpoint `sqlServer` and member `sql` of `nsp-tower` (§3.10); no firewall rule. The commit API connects through the private endpoint, the tower seeding job through the perimeter. Both use the host name `<server>.database.windows.net`, which resolves to the private endpoint inside the tower network.
 - Database `shipyard-ledger`: `sku: { name: 'Basic', tier: 'Basic' }`, `maxSizeBytes: 2147483648`, `zoneRedundant: false`. The ledger table and database user are created by the tower seeding job (§3.11, [05 §3](05-data-model-and-mock-data.md#3-ledger-azure-sql)).
 
 **AI Search** (`Microsoft.Search/searchServices@2025-05-01`): `sku: basic`, `replicaCount: 1`, `partitionCount: 1`, `disableLocalAuth: true` (no `authOptions`), `semanticSearch: free`, `publicNetworkAccess: enabled`. The index is created by the hook ([05 §4](05-data-model-and-mock-data.md#4-knowledge-index-azure-ai-search)).
@@ -247,7 +249,7 @@ Derived endpoints (outputs and settings):
 **Environments** (`Microsoft.App/managedEnvironments@2025-01-01`), one per resource group:
 
 - `workloadProfiles: [{ name: 'Consumption', workloadProfileType: 'Consumption' }]`, `zoneRedundant: false`.
-- Tower and enclave: `vnetConfiguration: { infrastructureSubnetId: <snet-apps of the zone's network>, internal: false }` (§3.10). The partner environment has no network.
+- No `vnetConfiguration`: no environment joins a virtual network, because a network-integrated environment creates a public IP for outbound traffic (§3.10). The apps and jobs reach Cosmos DB, SQL, Key Vault and the enclave storage with their managed identities through the network security perimeters.
 - `appLogsConfiguration: { destination: 'log-analytics', logAnalyticsConfiguration: { customerId: <log customerId>, sharedKey: <log primarySharedKey> } }`.
   - The enclave and partner modules reference the tower workspace as an `existing` resource with `scope: resourceGroup(<tower RG>)` and call `listKeys()` there. The key is never an output.
 
@@ -390,14 +392,14 @@ The commit API has **no** Easy Auth: it validates delegated tokens in code (06 �
 
 | Resource | Settings |
 |---|---|
-| Storage `stenc<token>` (`Microsoft.Storage/storageAccounts@2025-01-01`) | `StorageV2`, `Standard_LRS`, `allowSharedKeyAccess: false`, `allowBlobPublicAccess: false`, `minimumTlsVersion: TLS1_2`, `publicNetworkAccess: Disabled`, `networkAcls: { defaultAction: 'Deny', bypass: 'None' }`; blob containers `change-orders`, `design-extracts`, `reference`, `impact-summaries`; private endpoint `blob` in the enclave network (§3.10) |
-| Network `vnet-enclave-<token>` | §3.10 |
+| Storage `stenc<token>` (`Microsoft.Storage/storageAccounts@2025-01-01`) | `StorageV2`, `Standard_LRS`, `allowSharedKeyAccess: false`, `allowBlobPublicAccess: false`, `minimumTlsVersion: TLS1_2`, `publicNetworkAccess: SecuredByPerimeter`; blob containers `change-orders`, `design-extracts`, `reference`, `impact-summaries`; member `storage` of `nsp-enclave` (§3.10) |
+| Perimeter `nsp-enclave-<token>` | §3.10 |
 | Foundry `ais-enclave-<token>` | §3.4 |
 | Environment `cae-enclave-<token>` and app `ca-design-agent-<token>` | §3.5 |
 | Job `caj-seed-enclave-<token>` | §3.11 |
 | Identities `id-design-agent-<token>`, `id-seed-enclave-<token>` | §3.1 |
 
-No identity outside the enclave RG has a role on the enclave storage or model, and the deployer has none either: the enclave seeding job uploads the documents (SEC-05). The enclave storage is reachable only from the enclave network, which is not connected to the tower network (SEC-10).
+No identity outside the enclave RG has a role on the enclave storage or model, and the deployer has none either: the enclave seeding job uploads the documents (SEC-05). The enclave storage belongs to its own perimeter, separate from the tower perimeter (SEC-10).
 
 ### 3.9 Partner resource group
 
@@ -405,47 +407,72 @@ Environment `cae-partners-<token>`, app `ca-partners-<token>` with Easy Auth (§
 
 ### 3.10 Networking
 
-Cosmos DB, the SQL server, Key Vault and both storage accounts have **no public endpoint** (SEC-10, [ADR-16](04-architecture-decisions.md#adr-16)). Tenants often enforce this with Azure Policy (for example a *Modify* policy that sets `publicNetworkAccess` to `Disabled`), so the template disables public network access itself and reaches these services through private endpoints. The tower and the enclave each have their own virtual network; the networks are not peered.
+Cosmos DB, the SQL server, Key Vault and both storage accounts have **no open public endpoint** (SEC-10, [ADR-16](04-architecture-decisions.md#adr-16)). Tenants often enforce this with Azure Policy, for example a *Modify* policy that sets `publicNetworkAccess` to `Disabled` unless it is `Disabled` or `SecuredByPerimeter`. Many of them also make public IP addresses unusable, for example with an *Append* policy that adds IP tags, which need the approval-gated subscription feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress`. The template therefore uses two mechanisms, and neither creates a public IP:
 
-#### Virtual networks
+- **Private endpoints for the function apps.** Flex Consumption virtual network integration routes the outbound traffic of `func-tools` and `func-commit` into the tower network, where private endpoints serve the Functions host storage, Cosmos DB and SQL.
+- **Network security perimeters for the Container Apps.** No Container Apps environment joins a network, because a network-integrated environment creates a public IP for outbound traffic in its managed resource group (`ME_…`). Instead, Cosmos DB, SQL, Key Vault and the enclave storage set `publicNetworkAccess: SecuredByPerimeter` and are associated in enforced mode with a perimeter whose only inbound rule admits callers that authenticate with a managed identity of this subscription.
 
-`Microsoft.Network/virtualNetworks@2024-05-01`, subnets declared inline with `privateEndpointNetworkPolicies: 'Disabled'`:
+#### Access paths
+
+| Resource | `publicNetworkAccess` | Private endpoints | Perimeter | Callers |
+|---|---|---|---|---|
+| `st<token>` | `Disabled` | `blob`, `queue`, `table` | — | `func-tools`, `func-commit` (Functions host, deployment package) through the endpoints |
+| `cosmos-<token>` | `SecuredByPerimeter` | `Sql` | `nsp-tower-<token>` | `func-tools`, `func-commit` through the endpoint; `ca-orchestrator` and `caj-seed-tower` through the perimeter |
+| `sql-<token>` | `SecuredByPerimeter` | `sqlServer` | `nsp-tower-<token>` | `func-commit` through the endpoint; `caj-seed-tower` through the perimeter |
+| `kv-<token>` | `SecuredByPerimeter` | — | `nsp-tower-<token>` | `ca-orchestrator` (negotiation agent) through the perimeter |
+| `stenc<token>` | `SecuredByPerimeter` | — | `nsp-enclave-<token>` | `ca-design-agent` and `caj-seed-enclave` through the perimeter |
+
+#### Virtual network
+
+`Microsoft.Network/virtualNetworks@2024-05-01` in the tower resource group, subnets declared inline with `privateEndpointNetworkPolicies: 'Disabled'`:
 
 | Network | Address space | Subnets (delegation) | Used by |
 |---|---|---|---|
-| `vnet-tower-<token>` | `10.10.0.0/16` | `snet-apps` `10.10.0.0/23` (`Microsoft.App/environments`), `snet-functions` `10.10.2.0/26` (`Microsoft.App/environments`), `snet-private-endpoints` `10.10.3.0/26` | `cae-tower` (ui, orchestrator, solver, tower seeding job); `func-tools` and `func-commit` (virtual network integration); the tower private endpoints |
-| `vnet-enclave-<token>` | `10.20.0.0/16` | `snet-apps` `10.20.0.0/23` (`Microsoft.App/environments`), `snet-private-endpoints` `10.20.2.0/26` | `cae-enclave` (design agent, enclave seeding job); the private endpoint of `stenc<token>` |
+| `vnet-tower-<token>` | `10.10.0.0/16` | `snet-functions` `10.10.0.0/26` (`Microsoft.App/environments`), `snet-private-endpoints` `10.10.1.0/26` | `func-tools` and `func-commit` (virtual network integration); the private endpoints |
 
-- A Flex Consumption subnet is delegated to `Microsoft.App/environments`, is at least `/27` (`/26` for several apps) and can't be shared with a Container Apps environment or with private endpoints. The two function apps share `snet-functions`.
-- A Container Apps environment with workload profiles needs a delegated subnet of at least `/27`. `vnetConfiguration: { infrastructureSubnetId, internal: false }` keeps external ingress (ui, design agent) public; internal ingress (orchestrator, solver) stays reachable only inside the environment (SEC-09).
-- The `vnetConfiguration` of an environment can't be changed after creation. An environment that an earlier version created without a network must be deleted first (`azd down --purge --force`).
-- A Container Apps environment in a network creates a public IP for outbound traffic in its managed resource group (`ME_…`). When an Azure Policy adds IP tags to every public IP (for example `FirstPartyUsage=/Unprivileged`), creating that IP needs the subscription feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress`, whose registration needs approval; otherwise the environment fails with `SubscriptionNotRegisteredForFeature`. `preprovision.py` detects this case before provisioning (§10.2). Flex Consumption virtual network integration and private endpoints create no public IP.
+- A Flex Consumption subnet is delegated to `Microsoft.App/environments`, is at least `/27` (`/26` for several apps) and can't be shared with private endpoints. The two function apps share `snet-functions`.
+- The enclave has no network. No function app uses its storage, so the storage needs no private endpoint.
 
-#### Private endpoints
+#### Private DNS zones
 
-`Microsoft.Network/privateEndpoints@2024-05-01`, name `pe-<resource name>-<sub-resource>`, in `snet-private-endpoints` of the network, each with a `privateDnsZoneGroups` entry `default` that registers its address in the zone:
+`Microsoft.Network/privateDnsZones@2024-06-01` (location `global`) in the tower resource group, each linked to the tower network (`virtualNetworkLinks`, named after the network, `registrationEnabled: false`). Each private endpoint (`Microsoft.Network/privateEndpoints@2024-05-01`, name `pe-<resource name>-<sub-resource>`, in `snet-private-endpoints`) has a `privateDnsZoneGroups` entry `default` that registers its address in the zone of its sub-resource. Zone names use `environment().suffixes` where a suffix exists.
 
-| Resource | Sub-resource | Private DNS zone | Network |
+| Sub-resource | Private DNS zone |
+|---|---|
+| `blob` | `privatelink.blob.core.windows.net` |
+| `queue` | `privatelink.queue.core.windows.net` |
+| `table` | `privatelink.table.core.windows.net` |
+| `Sql` (Cosmos DB) | `privatelink.documents.azure.com` |
+| `sqlServer` | `privatelink.database.windows.net` |
+
+#### Network security perimeters
+
+`Microsoft.Network/networkSecurityPerimeters@2025-01-01` (module `network-perimeter.bicep`) with the child resources `profiles` (`data`), `profiles/accessRules` (`subscription`: `direction: 'Inbound'`, `subscriptions: [{ id: subscription().id }]`) and `resourceAssociations` (one per member: `privateLinkResource: { id }`, `profile: { id }`, `accessMode: 'Enforced'`, deployed one at a time with `@batchSize(1)`). Child resources have no `location`.
+
+| Perimeter | Resource group | Members (association) | Inbound access |
 |---|---|---|---|
-| `cosmos-<token>` | `Sql` | `privatelink.documents.azure.com` | tower |
-| `sql-<token>` | `sqlServer` | `privatelink.database.windows.net` | tower |
-| `kv-<token>` | `vault` | `privatelink.vaultcore.azure.net` | tower |
-| `st<token>` | `blob`, `queue`, `table` | `privatelink.blob.core.windows.net`, `privatelink.queue.core.windows.net`, `privatelink.table.core.windows.net` | tower |
-| `stenc<token>` | `blob` | `privatelink.blob.core.windows.net` | enclave |
+| `nsp-tower-<token>` | tower | `cosmos-<token>` (`cosmos`), `sql-<token>` (`sql`), `kv-<token>` (`vault`) | Managed identities of this subscription |
+| `nsp-enclave-<token>` | enclave | `stenc<token>` (`storage`) | Managed identities of this subscription |
+
+- An enforced association denies all public traffic that no rule admits. Cosmos DB, Key Vault and Storage answer HTTP 403 ("not authorized by network security perimeter"); SQL answers login error 42118. The deployer's user account is denied.
+- The subscription rule admits requests that authenticate with a managed identity (system- or user-assigned) of this subscription. Azure RBAC (§4) still decides what each identity may do.
+- Traffic through a private endpoint needs no rule: the function apps reach the associated Cosmos DB and SQL through their endpoints.
+- The tower and the enclave have separate perimeters; no tower identity has a role on the enclave storage (SEC-05).
+- Network security perimeter support is generally available for Storage and Key Vault and in public preview for Cosmos DB and Azure SQL Database (§12). It needs no feature registration.
 
 #### Rules
 
-- `publicNetworkAccess: Disabled` on Cosmos DB, the SQL server, Key Vault, `st<token>` and `stenc<token>`. The storage accounts also set `networkAcls: { defaultAction: 'Deny', bypass: 'None' }`. No SQL firewall rule exists.
-- Private DNS zones (`Microsoft.Network/privateDnsZones@2024-06-01`, location `global`) live in the resource group of their network and are linked to it (`virtualNetworkLinks`, named after the network, `registrationEnabled: false`). The enclave has its own `privatelink.blob` zone. Zone names use `environment().suffixes` where a suffix exists.
-- Clients keep the public host names (`<account>.documents.azure.com`, `<server>.database.windows.net`, `<vault>.vault.azure.net`, `<account>.blob.core.windows.net`); inside a network they resolve to the private endpoint. No setting or code changes.
-- Flex Consumption routes all outbound traffic of the function apps through `snet-functions`: the host storage, Cosmos DB and SQL are reached privately. The deployment package is uploaded by the platform, so `azd deploy` (remote build) works with the private host storage.
+- `st<token>` sets `publicNetworkAccess: Disabled` and `networkAcls: { defaultAction: 'Deny', bypass: 'None' }`: only its private endpoints reach it. No SQL firewall rule exists.
+- Clients keep the public host names (`<account>.documents.azure.com`, `<server>.database.windows.net`, `<vault>.vault.azure.net`, `<account>.blob.core.windows.net`). Inside the tower network they resolve to the private endpoint, elsewhere to the public endpoint that the perimeter guards. No setting or code changes.
+- Flex Consumption routes all outbound traffic of the function apps through `snet-functions`. The deployment package is uploaded by the platform, so `azd deploy` (remote build) works with the private host storage.
+- No Container Apps environment has a `vnetConfiguration` (§3.5). Private endpoints, perimeters and Flex Consumption virtual network integration create no public IP, so the template creates none.
 - Unchanged public endpoints: AI Search, the Foundry resources, Container Registry, API Management, Application Insights and the external container apps and function apps. All of them authenticate every caller (Entra ID, Easy Auth, APIM subscription keys).
-- Control-plane writes are unaffected: Bicep creates Cosmos DB containers and role assignments and the blob containers, and APIM writes the partner keys to Key Vault, all through ARM.
-- The deployer has no network path to Cosmos DB, SQL or the enclave storage, and no data-plane role on them. The data seeding jobs (§3.11) run inside the networks.
+- Control-plane writes are unaffected by the perimeters and private endpoints: Bicep creates Cosmos DB containers, the SQL database, blob containers and role assignments, and APIM writes the partner keys to Key Vault, all through ARM. Re-running `azd provision` therefore works with enforced associations.
+- The deployer has no network path to Cosmos DB, SQL, Key Vault or the enclave storage, and no data-plane role on them. The data seeding jobs (§3.11) seed them with their managed identities.
 
 ### 3.11 Data seeding jobs
 
-Component C23, code `src/data_seed` (package `shipyard_seed`), azd service `data-seed`. Two manually triggered Container Apps jobs seed the private data services from inside the networks (DATA-01, SEC-10):
+Component C23, code `src/data_seed` (package `shipyard_seed`), azd service `data-seed`. Two manually triggered Container Apps jobs seed the private data services with their managed identities, which the network security perimeters admit (DATA-01, SEC-10):
 
 | Setting | Tower job `caj-seed-tower-<token>` | Enclave job `caj-seed-enclave-<token>` |
 |---|---|---|
@@ -458,7 +485,7 @@ Component C23, code `src/data_seed` (package `shipyard_seed`), azd service `data
 
 - **Image.** `src/data_seed/Dockerfile` (build context: repository root) is `python:3.12-slim` plus `libltdl7 libkrb5-3 libgssapi-krb5-2` for `mssql-python`. It copies `src/shared/shipyard_common`, `src/data_seed/shipyard_seed`, `data/seed` and `data/sql`, never `data/enclave` (SEC-05). `CMD ["python", "-m", "shipyard_seed"]`; `SEED_TARGET` selects the steps.
 - **Enclave documents.** The client-confidential files of `data/enclave` never enter an image, a build context or a log. The postdeploy hook (§10.2) reads them on the deployer's machine and passes them to one execution of the enclave job in the environment variable `SEED_ENCLAVE_DOCUMENTS`: base64 of gzip-compressed JSON `{ "version": 1, "documents": [{ "container", "blob", "contentType", "data" (base64) }] }`, at most 96 KiB. Both sides accept only the containers `change-orders`, `design-extracts` and `reference` and blob names made of plain relative path segments. The value is part of the execution's template in the enclave resource group, so only principals with read access to that group can see it.
-- **Retries.** Each step retries HTTP 401/403, SQL login failure 18456 and database unavailable 40613 with exponential backoff (10 s to 60 s) for up to **10 minutes**, because data-plane role assignments and the SQL administrator take effect with a delay. Each step logs one line `[seed] <step>: <result>`; a failed step makes the execution fail.
+- **Retries.** Each step retries HTTP 401/403, SQL login failures 18456 and 42118 (perimeter) and database unavailable 40613 with exponential backoff (10 s to 60 s) for up to **10 minutes**, because data-plane role assignments, perimeter associations and the SQL administrator take effect with a delay. Each step logs one line `[seed] <step>: <result>`; a failed step makes the execution fail.
 - **Idempotency.** Cosmos DB is restored to the baseline (`replace_all`, like the demo reset; ledger rows, proposals and runs are kept), the DDL is guarded by `IF NOT EXISTS`, the database user is created or re-created (stale SID) and the blobs are overwritten. Every `azd deploy` of `data-seed` runs it again; re-run it alone with `azd hooks run postdeploy --service data-seed`.
 
 ## 4. Role assignments (RBAC matrix)
@@ -801,7 +828,7 @@ Verified azd behaviour (azd 1.37.1):
 
 ### 10.2 Hooks
 
-All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirements.txt`: `azure-identity`, `azure-search-documents`, `httpx`, pinned). No Azure CLI (DEP-03). The hooks never connect to Cosmos DB, SQL or the enclave storage: these have no public endpoint, and the data seeding jobs seed them inside the networks (§3.11).
+All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirements.txt`: `azure-identity`, `azure-search-documents`, `httpx`, pinned). No Azure CLI (DEP-03). The hooks never connect to Cosmos DB, SQL or the enclave storage: their perimeters admit only managed identities of the subscription and private endpoint traffic (§3.10), so the data seeding jobs seed them (§3.11).
 
 - **Credential.** Hooks use `AzureDeveloperCliCredential(tenant_id=AZURE_TENANT_ID)`, i.e. the `azd auth login` identity.
 - **ARM calls.** They use `httpx` against `https://management.azure.com` with a token for `https://management.azure.com/.default`.
@@ -821,8 +848,7 @@ All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirement
    - Call `GET …/locations/{location}/usages?api-version=2024-10-01` and warn when `limit − currentValue` of `OpenAI.<SKU>.<model>` is below the requested capacity. For `small`, the tower and enclave capacities are summed.
    - A missing model fails with the list of available `gpt-*` models and versions in the region and how to set `SMALL_MODEL_*` / `REASONING_MODEL_*`.
 4. `ENTRA_MODE=existing` → all ten `EXISTING_*` values are set.
-5. Public IP policy (§3.10): unless the feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress` is `Registered`, list the custom policy definitions (`$filter=policyType eq 'Custom'`) and the policy assignments of the subscription (`$filter=atScope()`), resolve the assigned policy sets and fail when an enforced assignment appends or modifies `Microsoft.Network/publicIPAddresses/ipTags`. The message names the policy and the feature registration. If the assignments can't be read, only warn.
-6. Warn when soft-deleted Key Vaults, Cognitive Services accounts or API Management services tagged with this `azd-env-name` exist in the region (from earlier `azd down` without `--purge`).
+5. Warn when soft-deleted Key Vaults, Cognitive Services accounts or API Management services tagged with this `azd-env-name` exist in the region (from earlier `azd down` without `--purge`).
 
 **`postprovision.py`** (idempotent, DATA-01). Step 1 retries on HTTP 403 with exponential backoff for up to **10 minutes**, because data-plane role assignments propagate slowly.
 
@@ -846,7 +872,7 @@ All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirement
   - then `DELETE /directory/deletedItems/{id}` (permanent delete, so the `uniqueName` can be reused).
 - Missing applications are skipped. A Graph failure prints the manual cleanup steps and exits with 0, so teardown of Azure resources is never blocked.
 
-`azd down --purge --force` deletes the three resource groups (all tagged with `azd-env-name`) with their networks, private endpoints, private DNS zones and jobs, and purges Key Vault, Foundry resources and API Management. `postdown.py` then removes the Entra applications (DEP-05, VAL-C07).
+`azd down --purge --force` deletes the three resource groups (all tagged with `azd-env-name`) with the network, private endpoints, private DNS zones, network security perimeters and jobs, and purges Key Vault, Foundry resources and API Management. `postdown.py` then removes the Entra applications (DEP-05, VAL-C07).
 
 ## 11. Footprint and cost
 
@@ -862,7 +888,7 @@ Lowest SKUs that satisfy the demo (NFR-05). Approximate list prices, for orienta
 | Cosmos DB | Serverless | Request units consumed |
 | Foundry models | GlobalStandard | Tokens; one replan ≈ 5 narration calls + 1 briefing + 1 summary + 1 enclave summary |
 | ACR / Key Vault / Log Analytics / App Insights / Storage | Basic / Standard / PerGB2018 | Small |
-| Private endpoints / private DNS zones | 7 endpoints, 7 zones (§3.10) | ~USD 7/month per endpoint plus processed data; ~USD 0.50/month per zone. Virtual networks are free |
+| Private endpoints / private DNS zones | 5 endpoints, 5 zones (§3.10) | ~USD 7/month per endpoint plus processed data; ~USD 0.50/month per zone. The virtual network and the network security perimeters have no charge |
 
 Tear down after the demo with `azd down --purge --force` ([11 §6](11-deployment.md#6-teardown)).
 
@@ -878,6 +904,14 @@ Verified in this repository's toolchain:
 - azd deploys `Microsoft.App/jobs` with `host: containerapp` (azd ≥ 1.23.8) and resolves service hooks inside the project root (§10.1).
 - `mssql-python` 1.16 `token_provider=` with an `azure-identity` credential.
 
+Verified in a subscription whose Azure Policy forces private access on the data services and tags public IPs (§3.10):
+
+- A Container Apps environment in a virtual network fails with `SubscriptionNotRegisteredForFeature` (`Microsoft.Network/AllowBringYourOwnPublicIpAddress`). Without a network it needs no public IP.
+- The policy leaves `publicNetworkAccess: SecuredByPerimeter` unchanged. A Container Apps job without a network, with a user-assigned managed identity, reads and writes Cosmos DB, Storage and Key Vault and logs in to SQL through an enforced perimeter with the subscription rule. A user token from outside gets HTTP 403.
+- A Flex Consumption app with virtual network integration reaches the associated Cosmos DB and SQL through their private endpoints (SQL sees the app's private address) and deploys with remote build to its private host storage.
+- With enforced associations, ARM still creates Cosmos DB containers, SQL databases, blob containers and Key Vault secrets.
+- The SQL Microsoft Entra administrator of a managed identity uses its client ID as `sid` with `principalType: 'Application'`.
+
 Not verifiable without a subscription. Each is covered by a cloud validation in [12-validation.md](12-validation.md) and a fallback:
 
 | Risk | Validation | Fallback |
@@ -889,4 +923,4 @@ Not verifiable without a subscription. Each is covered by a cloud validation in 
 | MCP triggers not covered by the always-ready `http` group | VAL-C04 first-run latency | Warm-up (06 §3) |
 | Placeholder image port ≠ target port during the first provision | VAL-C01 | None needed: the first `azd deploy` replaces the image |
 | A seeding execution fails (for example a role assignment that takes longer than 10 minutes to propagate) | postdeploy hook result, VAL-C01 | `azd hooks run postdeploy --service data-seed` (idempotent); the job's *Execution history* shows the console logs |
-| An environment created before the private networking cannot be updated in place (`vnetConfiguration` is immutable) | VAL-C01 | `azd down --purge --force`, then `azd up` |
+| Network security perimeter support for Cosmos DB and Azure SQL Database is in public preview and may change | VAL-C01 (seeding jobs), VAL-C02 | The function apps use private endpoints and are unaffected; re-run the seeding with `azd hooks run postdeploy --service data-seed`; alternatives in [ADR-16](04-architecture-decisions.md#adr-16) |

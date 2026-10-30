@@ -1,5 +1,5 @@
 // Manually triggered Container Apps job (08 §3.11): the data seeding jobs of the tower and the enclave.
-// They run inside the virtual networks, so they reach the data services through their private endpoints (SEC-10).
+// They reach the data services with their managed identities through the network security perimeters (SEC-10).
 import { envVar, identityInfo, placeholderJobImage } from 'types.bicep'
 
 @description('Azure region.')

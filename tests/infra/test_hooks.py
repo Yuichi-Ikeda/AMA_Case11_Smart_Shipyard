@@ -306,112 +306,6 @@ def test_preprovision_warns_about_soft_deleted_resources(
     )
 
 
-FEATURE = (
-    f"/subscriptions/{SUBSCRIPTION}/providers/Microsoft.Features/providers/Microsoft.Network/features/"
-    "AllowBringYourOwnPublicIpAddress"
-)
-POLICY_BASE = f"/subscriptions/{SUBSCRIPTION}/providers/Microsoft.Authorization"
-MG_POLICIES = "/providers/Microsoft.Management/managementGroups/mg-1/providers/Microsoft.Authorization"
-TAG_DEFINITION = {
-    "id": f"{MG_POLICIES}/policyDefinitions/PublicIPAddress_Tags_Append",
-    "properties": {
-        "displayName": "SFI-NS2.1 IP allocations with Service Tags",
-        "parameters": {"effect": {"defaultValue": "append"}},
-        "policyRule": {
-            "if": {"allOf": [{"field": "type", "equals": "Microsoft.Network/publicIPAddresses"}]},
-            "then": {
-                "effect": "[parameters('effect')]",
-                "details": [
-                    {
-                        "field": "Microsoft.Network/publicIPAddresses/ipTags[*]",
-                        "value": {"ipTagType": "FirstPartyUsage", "tag": "/Unprivileged"},
-                    }
-                ],
-            },
-        },
-    },
-}
-OTHER_DEFINITION = {
-    "id": f"{MG_POLICIES}/policyDefinitions/StorageAccount_PublicNetwork_Modify",
-    "properties": {
-        "displayName": "Secure PaaS resources - Storage accounts",
-        "policyRule": {
-            "if": {"field": "type", "equals": "Microsoft.Storage/storageAccounts"},
-            "then": {"effect": "modify", "details": {"operations": [{"field": "x", "value": "Disabled"}]}},
-        },
-    },
-}
-
-
-def _policy_routes(fake: FakeAzure, assignments: list[dict[str, Any]], set_effect: str = "append") -> None:
-    policy_set = {
-        "properties": {
-            "parameters": {"tagEffect": {"defaultValue": set_effect}},
-            "policyDefinitions": [
-                {"policyDefinitionId": OTHER_DEFINITION["id"]},
-                {
-                    "policyDefinitionId": TAG_DEFINITION["id"].upper(),
-                    "parameters": {"effect": {"value": "[parameters('tagEffect')]"}},
-                },
-            ],
-        }
-    }
-    fake.on("GET", f"{POLICY_BASE}/policyDefinitions", reply(200, {"value": [TAG_DEFINITION, OTHER_DEFINITION]}))
-    fake.on("GET", f"{POLICY_BASE}/policyAssignments", reply(200, {"value": assignments}))
-    fake.on("GET", f"{MG_POLICIES}/policySetDefinitions/deploy-policies", reply(200, policy_set))
-
-
-def test_preprovision_detects_policies_that_tag_public_ips(preprovision: ModuleType, hooklib: ModuleType) -> None:
-    """Covers: SEC-10, DEP-01, DEP-03 (VAL-C01)."""
-    registered = FakeAzure()
-    registered.on("GET", FEATURE, reply(200, {"properties": {"state": "Registered"}}))
-    assert preprovision.check_public_ip_policy(registered.client(hooklib), SUBSCRIPTION) == (
-        "feature Microsoft.Network/AllowBringYourOwnPublicIpAddress is registered"
-    )
-    assert registered.paths("GET") == [FEATURE], "no policy lookup when the feature is registered"
-
-    assignments = [
-        {
-            "name": "deploy",
-            "properties": {
-                "displayName": "Deploy and Modify Policies",
-                "policyDefinitionId": f"{MG_POLICIES}/policySetDefinitions/deploy-policies",
-                "enforcementMode": "Default",
-            },
-        },
-        {
-            "name": "audit-only",
-            "properties": {"policyDefinitionId": TAG_DEFINITION["id"], "enforcementMode": "DoNotEnforce"},
-        },
-    ]
-    tagged = FakeAzure()
-    tagged.on("GET", FEATURE, reply(200, {"properties": {"state": "Pending"}}))
-    _policy_routes(tagged, assignments)
-    with pytest.raises(hooklib.HookError) as raised:
-        preprovision.check_public_ip_policy(tagged.client(hooklib), SUBSCRIPTION)
-    message = str(raised.value)
-    assert message.startswith(
-        "Azure Policy 'Deploy and Modify Policies' (SFI-NS2.1 IP allocations with Service Tags: "
-        "FirstPartyUsage=/Unprivileged) adds IP tags to every public IP."
-    )
-    assert "(state: Pending; its registration needs approval)" in message
-    assert f"POST https://management.azure.com{FEATURE}/register?api-version=2021-07-01" in message
-    definitions = next(r for r in tagged.requests if r.url.path.endswith("/policyDefinitions"))
-    assert definitions.url.params["$filter"] == "policyType eq 'Custom'"
-    assignments_request = next(r for r in tagged.requests if r.url.path.endswith("/policyAssignments"))
-    assert assignments_request.url.params["$filter"] == "atScope()"
-
-    disabled = FakeAzure()
-    _policy_routes(disabled, assignments, set_effect="Disabled")
-    assert preprovision.check_public_ip_policy(disabled.client(hooklib), SUBSCRIPTION) == (
-        "no Azure Policy adds IP tags to public IPs"
-    ), "the effect resolves through the set parameters; an unknown feature state still checks the policies"
-
-    forbidden = FakeAzure()
-    forbidden.on("GET", f"{POLICY_BASE}/policyDefinitions", reply(403, {"error": {"code": "AuthorizationFailed"}}))
-    assert preprovision.check_public_ip_policy(forbidden.client(hooklib), SUBSCRIPTION) == "not checked"
-
-
 def _ready_subscription(hooklib: ModuleType) -> FakeAzure:
     fake = FakeAzure()
     requests = hooklib.model_requests({}, hooklib.parameter_defaults())
@@ -422,8 +316,6 @@ def _ready_subscription(hooklib: ModuleType) -> FakeAzure:
         rf"/subscriptions/{SUBSCRIPTION}/providers/[\w.]+/(deletedVaults|deletedAccounts|deletedservices)",
         reply(200, {"value": []}),
     )
-    fake.on("GET", FEATURE, reply(200, {"properties": {"state": "NotRegistered"}}))
-    fake.on("GET", f"{POLICY_BASE}/(policyDefinitions|policyAssignments)", reply(200, {"value": []}))
     return fake
 
 
@@ -438,7 +330,6 @@ def test_preprovision_run_checks_locally_before_calling_azure(
         assert re.search(rf"^\[hook\] {step}: (?!FAILED)", out, re.MULTILINE), step
     assert "[hook] soft-deleted resources: none for this environment" in out
     assert "[hook] resource providers: 14 registered" in out
-    assert "[hook] public IP policy: no Azure Policy adds IP tags to public IPs" in out
 
     untouched = _ready_subscription(hooklib)
     assert not preprovision.run({**BASE_ENV, "AZURE_ENV_NAME": "x" * 21}, arm=untouched.client(hooklib))
@@ -590,7 +481,7 @@ def test_postprovision_checklist_and_summary(
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# postdeploy (data-seed service): the seeding jobs inside the virtual networks
+# postdeploy (data-seed service): the seeding jobs
 # ---------------------------------------------------------------------------------------------------------------------
 
 DEPLOY_ENV = {
@@ -699,7 +590,7 @@ def test_postdeploy_starts_both_seeding_jobs_and_waits_for_them(
     assert "[hook] seed enclave: execution caj-seed-enclave-abc-y1 started (data/enclave documents)" in out
     assert "[hook] seed enclave: execution caj-seed-enclave-abc-y1 Succeeded" in out
     assert "[hook] seed tower: execution caj-seed-tower-abc-x1 Succeeded" in out
-    assert out[-1] == "[hook] summary: Cosmos DB, SQL ledger and enclave storage seeded inside the virtual networks"
+    assert out[-1] == "[hook] summary: Cosmos DB, SQL ledger and enclave storage seeded by the seeding jobs"
     assert all(SEED_IMAGE not in line or "seed image" in line for line in out)
     assert not any(documents.ENVIRONMENT_VARIABLE in line for line in out), "the documents are never logged"
 

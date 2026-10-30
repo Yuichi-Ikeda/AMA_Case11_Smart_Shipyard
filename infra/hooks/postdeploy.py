@@ -1,7 +1,8 @@
 """azd postdeploy hook of the ``data-seed`` service (Specification/08-infrastructure.md §10.2, DATA-01, SEC-10).
 
-Cosmos DB, Azure SQL and the enclave storage have no public endpoint, so the seed runs inside the virtual networks as
-two Container Apps jobs (§3.11). After ``azd deploy`` has put the data-seed image on the tower job, this hook:
+Cosmos DB, Azure SQL and the enclave storage admit only managed identities of the subscription (network security
+perimeters, §3.10), so two Container Apps jobs seed them with their own identities (§3.11). After ``azd deploy`` has put
+the data-seed image on the tower job, this hook:
 
 1. reads the image of the tower job; the placeholder image means that the service has not been deployed yet;
 2. starts the tower job: Cosmos DB baseline, SQL ledger schema and the database user of ``id-commit-api``;
@@ -218,7 +219,7 @@ def run(
             "`azd hooks run postdeploy --service data-seed` (idempotent)",
         )
         return False
-    log("summary", "Cosmos DB, SQL ledger and enclave storage seeded inside the virtual networks")
+    log("summary", "Cosmos DB, SQL ledger and enclave storage seeded by the seeding jobs")
     return True
 
 

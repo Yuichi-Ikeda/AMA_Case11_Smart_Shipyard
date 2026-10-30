@@ -114,7 +114,7 @@ END
   - `COMMIT`: schedule version, changed activities and hull status. The actor is the user (the commit is made on the user's behalf).
 - Database principals (created by the tower seeding job from client IDs, no Directory Readers role needed):
   - `id-commit-api`: `SELECT, INSERT` on `ledger.ScheduleLedger`.
-  - `id-seed-tower` (identity of the tower seeding job): Microsoft Entra administrator of the server. The deployer has no access; the server has no public endpoint (SEC-10).
+  - `id-seed-tower` (identity of the tower seeding job): Microsoft Entra administrator of the server. The deployer has no access: the server's network security perimeter admits only managed identities of the subscription (SEC-10).
 - Local mode: SQLite with the same columns and `BEFORE UPDATE` / `BEFORE DELETE` triggers that `RAISE(ABORT, ...)`. `ledgerTransactionId` is a local counter.
 
 ## 4. Knowledge index (Azure AI Search)
@@ -267,8 +267,8 @@ Projected finish day 57 ≤ 62 → **0 days at risk**. The run ends with "no rec
 
 | Operation | Implementation | Idempotency |
 |---|---|---|
-| Seed Cosmos DB | Tower seeding job (`infra/hooks/postdeploy.py` starts it) → `store.reseed()` with `CosmosStore` (`id-seed-tower`, data-plane role assigned by Bicep, private endpoint) | `replace_all` upserts the seed and deletes extra documents in operational containers |
-| Upload enclave documents | Enclave seeding job → `azure-storage-blob` (`id-seed-enclave` has *Storage Blob Data Contributor* on the enclave account; private endpoint). The hook passes the files of `data/enclave` per execution | Overwrite |
+| Seed Cosmos DB | Tower seeding job (`infra/hooks/postdeploy.py` starts it) → `store.reseed()` with `CosmosStore` (`id-seed-tower`, data-plane role assigned by Bicep, through the tower network security perimeter) | `replace_all` upserts the seed and deletes extra documents in operational containers |
+| Upload enclave documents | Enclave seeding job → `azure-storage-blob` (`id-seed-enclave` has *Storage Blob Data Contributor* on the enclave account; through the enclave network security perimeter). The hook passes the files of `data/enclave` per execution | Overwrite |
 | Create and load the search index | `infra/hooks/postprovision.py` → `azure-search-documents` `SearchIndexClient.create_or_update_index` + `merge_or_upload_documents` (deployer identity; AI Search is public, Entra only) | Create-or-update |
 | Ledger schema and DB users | Tower seeding job → `mssql-python` with an Entra token of `id-seed-tower` (server administrator); `CREATE USER [<name>] WITH SID = <client-id bytes>, TYPE = E` if missing; `GRANT SELECT, INSERT ON ledger.ScheduleLedger` | `IF NOT EXISTS` guards |
 | Reset (demo) | Commit API `POST /api/reset` (Planner) → `store.reseed()`; ledger, proposals and runs are kept | Always restores the baseline |

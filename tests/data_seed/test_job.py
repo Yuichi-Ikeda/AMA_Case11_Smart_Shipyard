@@ -1,7 +1,8 @@
 """``shipyard_seed.job``: the steps of the tower and enclave seeding jobs, offline with fakes (08 §3.11).
 
-The jobs run inside the virtual networks because Cosmos DB, Azure SQL and the enclave storage have no public endpoint
-(SEC-10). Azure SDK clients run unchanged on a fake ``requests`` adapter (``tests.infra.support.sdk_transport``).
+The jobs seed the data because Cosmos DB, Azure SQL and the enclave storage admit only managed identities of the
+subscription (SEC-10). Azure SDK clients run unchanged on a fake ``requests`` adapter
+(``tests.infra.support.sdk_transport``).
 """
 
 from __future__ import annotations
@@ -35,6 +36,10 @@ LOGIN_FAILED = (
 DATABASE_STARTING = (
     "Driver Error: Client unable to establish connection; DDBC Error: [Microsoft][SQL Server]Database "
     "'shipyard-ledger' on server 'sql-abc' is not currently available. Please retry the connection later."
+)
+PERIMETER_DENIED = (
+    "Driver Error: Client unable to establish connection; DDBC Error: [Microsoft][SQL Server]Login failed because the "
+    "network security perimeter denied inbound access."
 )
 SYNTAX_ERROR = "Driver Error: Syntax error or access violation; DDBC Error: [Microsoft][SQL Server]Incorrect syntax"
 
@@ -145,7 +150,7 @@ def test_setup_sql_ledger_applies_the_ddl_and_grants_the_commit_api() -> None:
     connection_string = (
         "Server=tcp:sql-abc.database.windows.net,1433;Database=shipyard-ledger;Encrypt=yes;TrustServerCertificate=no"
     )
-    assert attempts == [(connection_string, credential)] * 2, "the private endpoint keeps the public host name"
+    assert attempts == [(connection_string, credential)] * 2, "the perimeter keeps the public host name"
     assert sleeps == [10.0]
     assert connection.closed
     batches = ledger.split_sql_batches((REPO_ROOT / "data" / "sql" / "001_ledger.sql").read_text(encoding="utf-8"))
@@ -204,7 +209,7 @@ def test_setup_sql_ledger_closes_the_connection_and_validates_first() -> None:
 
 
 def test_retry_classification_covers_role_and_administrator_propagation() -> None:
-    """Covers: DATA-01, DEP-04 (VAL-C01, VAL-C06)."""
+    """Covers: DATA-01, DEP-04, SEC-10 (VAL-C01, VAL-C06)."""
 
     class AzureCoreError(Exception):
         def __init__(self, status_code: int) -> None:
@@ -215,6 +220,7 @@ def test_retry_classification_covers_role_and_administrator_propagation() -> Non
     assert job.is_retryable(AzureCoreError(401))
     assert job.is_retryable(RuntimeError(LOGIN_FAILED))
     assert job.is_retryable(RuntimeError(DATABASE_STARTING))
+    assert job.is_retryable(RuntimeError(PERIMETER_DENIED)), "42118 whatever SQLSTATE the driver reports"
     assert job.is_retryable(RuntimeError("Driver Error: Invalid authorization specification"))
     assert job.is_retryable(RuntimeError("ErrorCode:AuthorizationPermissionMismatch"))
     assert not job.is_retryable(AzureCoreError(404))

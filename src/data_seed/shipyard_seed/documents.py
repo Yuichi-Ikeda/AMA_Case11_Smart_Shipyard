@@ -2,8 +2,8 @@
 
 ``data/enclave`` must never be part of an image or a build context (SEC-05). The hook therefore reads the files on
 the deployer's machine and hands them to one execution of the enclave job as the environment variable
-``SEED_ENCLAVE_DOCUMENTS``: base64 of gzip-compressed JSON. The job decodes them and uploads them inside the
-enclave network. Only the standard library is used, so the hook and the job share this module.
+``SEED_ENCLAVE_DOCUMENTS``: base64 of gzip-compressed JSON. The job decodes them and uploads them with its own
+identity. Only the standard library is used, so the hook and the job share this module.
 """
 
 from __future__ import annotations

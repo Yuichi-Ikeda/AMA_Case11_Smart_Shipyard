@@ -1,7 +1,7 @@
-// Enclave resource group composition (08 §3.8): identities, network, storage, Foundry, Container Apps environment,
-// the design-change agent (A2A server, ADR-04) and the enclave seeding job. The enclave has no network path or role
-// from the tower except the A2A endpoint guarded by Easy Auth in code (SEC-05); its virtual network is not peered
-// with the tower network, and its storage is reachable only through its private endpoint (SEC-10).
+// Enclave resource group composition (08 §3.8): identities, storage and its network security perimeter, Foundry,
+// Container Apps environment, the design-change agent (A2A server, ADR-04) and the enclave seeding job. The enclave
+// has no role from the tower except the A2A endpoint guarded by Easy Auth in code (SEC-05); its storage admits only
+// managed identities of this subscription through its own perimeter (SEC-10).
 import { envVar, identityInfo, roles } from '../shared/types.bicep'
 
 @description('Azure region.')
@@ -58,7 +58,6 @@ param enclaveModelCapacity int
 param modelSkuName string
 
 var appName = 'ca-design-agent-${resourceToken}'
-var blobDnsZoneName = 'privatelink.blob.${environment().suffixes.storage}'
 
 resource designAgentIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = {
   name: 'id-design-agent-${resourceToken}'
@@ -86,23 +85,6 @@ var seed identityInfo = {
   principalId: seedIdentity.properties.principalId
 }
 
-module network '../shared/virtual-network.bicep' = {
-  name: 'enclave-network'
-  params: {
-    location: location
-    tags: tags
-    name: 'vnet-enclave-${resourceToken}'
-    addressPrefix: '10.20.0.0/16'
-    subnets: [
-      { name: 'snet-apps', addressPrefix: '10.20.0.0/23', delegation: 'Microsoft.App/environments' }
-      { name: 'snet-private-endpoints', addressPrefix: '10.20.2.0/26' }
-    ]
-    privateDnsZoneNames: [
-      blobDnsZoneName
-    ]
-  }
-}
-
 module storage 'storage.bicep' = {
   name: 'enclave-storage'
   params: {
@@ -111,8 +93,19 @@ module storage 'storage.bicep' = {
     tags: tags
     designAgentPrincipalId: designAgent.principalId
     seedPrincipalId: seed.principalId
-    privateEndpointSubnetId: network.outputs.subnetIds['snet-private-endpoints']
-    privateDnsZoneId: network.outputs.privateDnsZoneIds[blobDnsZoneName]
+  }
+}
+
+// SEC-10: the enclave storage has its own perimeter, separate from the tower perimeter.
+module perimeter '../shared/network-perimeter.bicep' = {
+  name: 'enclave-perimeter'
+  params: {
+    location: location
+    tags: tags
+    name: 'nsp-enclave-${resourceToken}'
+    members: {
+      storage: storage.outputs.id
+    }
   }
 }
 
@@ -138,7 +131,6 @@ module containerEnv '../shared/container-env.bicep' = {
     name: 'cae-enclave-${resourceToken}'
     logAnalyticsWorkspaceName: logAnalyticsWorkspaceName
     logAnalyticsResourceGroupName: towerResourceGroupName
-    infrastructureSubnetId: network.outputs.subnetIds['snet-apps']
   }
 }
 

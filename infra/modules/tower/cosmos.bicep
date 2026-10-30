@@ -1,5 +1,6 @@
 // Cosmos DB (serverless, Entra-only) with the operational containers and data-plane roles (08 §3.3, R03-R05).
-// Public network access is disabled; apps and the seeding job use the private endpoint (08 §3.10, SEC-10).
+// No open public access (08 §3.10, SEC-10): the function apps use the private endpoint; the orchestrator and the tower
+// seeding job come through the tower network security perimeter (managed identities of this subscription only).
 
 @description('Azure region.')
 param location string
@@ -78,7 +79,7 @@ resource account 'Microsoft.DocumentDB/databaseAccounts@2025-04-15' = {
     disableLocalAuth: true
     disableKeyBasedMetadataWriteAccess: true
     minimalTlsVersion: 'Tls12'
-    publicNetworkAccess: 'Disabled'
+    publicNetworkAccess: 'SecuredByPerimeter'
   }
 }
 
@@ -150,6 +151,7 @@ resource dataRoles 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@202
   }
 ]
 
+output id string = account.id
 output name string = account.name
 output endpoint string = account.properties.documentEndpoint
 output databaseName string = database.name

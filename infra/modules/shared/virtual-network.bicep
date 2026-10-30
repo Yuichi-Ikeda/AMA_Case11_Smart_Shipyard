@@ -1,5 +1,5 @@
-// Virtual network of one zone with its subnets and the private DNS zones linked to it (08 §3.10, SEC-10).
-// Used for the tower and the enclave; the two networks are not peered.
+// Virtual network with its subnets and the private DNS zones linked to it (08 §3.10, SEC-10). Used for the tower
+// network of the function apps and the private endpoints.
 import { subnetInfo } from 'types.bicep'
 
 @description('Azure region.')
@@ -14,7 +14,7 @@ param name string
 @description('Address space of the virtual network (CIDR).')
 param addressPrefix string
 
-@description('Subnets: Container Apps and Flex Consumption subnets are delegated, private-endpoint subnets are not.')
+@description('Subnets: Flex Consumption subnets are delegated, private-endpoint subnets are not.')
 param subnets subnetInfo[]
 
 @description('Private DNS zones of the private endpoints in this network; they are created here and linked to it.')

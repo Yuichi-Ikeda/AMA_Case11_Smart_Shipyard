@@ -1,7 +1,7 @@
 // Azure SQL logical server (Entra-only) and the ledger database (08 §3.3, SEC-01).
-// Public network access is disabled: the commit API and the seeding job connect through the private endpoint
-// (08 §3.10, SEC-10). The ledger table and the database user of id-commit-api are created by the tower seeding job,
-// whose identity id-seed-tower is the server's Microsoft Entra administrator (08 §3.11).
+// No open public access and no firewall rule (08 §3.10, SEC-10): the commit API connects through the private endpoint,
+// the tower seeding job through the tower network security perimeter. The job creates the ledger table and the
+// database user of id-commit-api; its identity id-seed-tower is the server's Microsoft Entra administrator (08 §3.11).
 import { identityInfo } from '../shared/types.bicep'
 
 @description('Azure region.')
@@ -30,7 +30,7 @@ resource server 'Microsoft.Sql/servers@2023-08-01' = {
   tags: tags
   properties: {
     minimalTlsVersion: '1.2'
-    publicNetworkAccess: 'Disabled'
+    publicNetworkAccess: 'SecuredByPerimeter'
     administrators: {
       administratorType: 'ActiveDirectory'
       azureADOnlyAuthentication: true
@@ -71,6 +71,7 @@ resource database 'Microsoft.Sql/servers/databases@2023-08-01' = {
   }
 }
 
+output id string = server.id
 output serverName string = server.name
 output serverFqdn string = server.properties.fullyQualifiedDomainName
 output databaseName string = database.name

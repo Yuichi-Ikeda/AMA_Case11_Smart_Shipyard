@@ -1,7 +1,7 @@
 // Enclave storage account (08 §3.8): design data of the enclave, readable only by id-design-agent
 // (R15, R16) and id-seed-enclave (R17, seeding by the enclave seeding job). SEC-05.
-// Public network access is disabled; both identities run in the enclave network and use the private endpoint
-// (08 §3.10, SEC-10).
+// No open public access: the enclave network security perimeter admits only managed identities of this subscription
+// (08 §3.10, SEC-10); the roles above limit them to the two enclave identities.
 import { roles } from '../shared/types.bicep'
 
 @description('Azure region.')
@@ -20,12 +20,6 @@ param designAgentPrincipalId string
 
 @description('Principal ID of id-seed-enclave (R17, seeding).')
 param seedPrincipalId string
-
-@description('Resource ID of the private-endpoint subnet of the enclave network.')
-param privateEndpointSubnetId string
-
-@description('Resource ID of the enclave privatelink.blob zone.')
-param privateDnsZoneId string
 
 // Read-only containers (seeded by the enclave seeding job); impact-summaries is declared on its own below.
 var containerNames = [
@@ -47,24 +41,7 @@ resource storage 'Microsoft.Storage/storageAccounts@2025-01-01' = {
     allowBlobPublicAccess: false
     minimumTlsVersion: 'TLS1_2'
     supportsHttpsTrafficOnly: true
-    publicNetworkAccess: 'Disabled'
-    networkAcls: {
-      defaultAction: 'Deny'
-      bypass: 'None'
-    }
-  }
-}
-
-module privateEndpoint '../shared/private-endpoint.bicep' = {
-  name: 'pe-${storage.name}-blob'
-  params: {
-    location: location
-    tags: tags
-    name: 'pe-${storage.name}-blob'
-    subnetId: privateEndpointSubnetId
-    targetId: storage.id
-    groupId: 'blob'
-    privateDnsZoneId: privateDnsZoneId
+    publicNetworkAccess: 'SecuredByPerimeter'
   }
 }
 
@@ -125,5 +102,6 @@ resource seedContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = 
   }
 }
 
+output id string = storage.id
 output name string = storage.name
 output blobEndpoint string = storage.properties.primaryEndpoints.blob

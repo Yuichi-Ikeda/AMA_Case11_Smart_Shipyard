@@ -531,4 +531,4 @@ In-process mode (`scripts/run_local.py` without `--serve`, and the integration t
 
 Function apps additionally need the identity-based host settings `AzureWebJobsStorage__accountName`, `AzureWebJobsStorage__credential=managedidentity` and `AzureWebJobsStorage__clientId` (08 §3).
 
-Endpoints keep their public host names in Azure. Cosmos DB, SQL, Key Vault and the storage accounts resolve to private endpoints inside the tower and enclave networks (08 §3.10), so no variable changes with the network.
+Endpoints keep their public host names in Azure. Inside the tower network (function apps), the Functions storage, Cosmos DB and SQL resolve to private endpoints; elsewhere the network security perimeters admit the apps' managed identities on the public endpoints (08 §3.10). No variable changes with the network.
