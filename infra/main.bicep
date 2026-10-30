@@ -517,6 +517,11 @@ module commitApi 'modules/tower/function-app.bicep' = {
       ORCHESTRATOR_CLIENT_ID: ids.orchestrator.clientId
     }
   }
+  // Both apps join snet-functions. A join holds the subnet's service association link lease, so concurrent joins
+  // fail with "Failed to acquire ServiceAssociationLinkLease"; the apps are deployed one after the other (08 §3.10).
+  dependsOn: [
+    yardTools
+  ]
 }
 
 var commitApiUrl = 'https://${commitApi.outputs.defaultHostName}'

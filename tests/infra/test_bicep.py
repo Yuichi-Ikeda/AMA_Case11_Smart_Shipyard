@@ -518,7 +518,7 @@ def test_data_services_have_no_open_public_access() -> None:
 
 
 def test_function_apps_reach_their_private_endpoints_through_the_tower_network() -> None:
-    """Covers: SEC-10, SEC-09, NFR-04 (VAL-S01, VAL-C02)."""
+    """Covers: SEC-10, SEC-09, NFR-04, DEP-01, DEP-04 (VAL-S01, VAL-C02)."""
     main = _main()
     network = bicep_block(main, "module towerNetwork '")
     (row,) = table_rows(spec_section("#### Virtual network"))
@@ -535,6 +535,9 @@ def test_function_apps_reach_their_private_endpoints_through_the_tower_network()
     assert functions[1] == "Microsoft.App/environments" and functions[0].prefixlen <= 26, "two Flex apps share it"
     for module in ("yardTools", "commitApi"):
         assert "virtualNetworkSubnetId: subnetIds['snet-functions']" in bicep_block(main, f"module {module} '")
+    # A subnet join holds the service association link lease: concurrent joins fail (Conflict).
+    assert re.search(r"dependsOn: \[\s*yardTools\s*\]", bicep_block(main, "module commitApi '")), "one join at a time"
+    assert "dependsOn" not in bicep_block(main, "module yardTools '")
     assert "virtualNetworkSubnetId: virtualNetworkSubnetId" in _module_text("tower/function-app.bicep")
     users = [path.name for path in bicep_files() if "/virtual-network.bicep'" in path.read_text(encoding="utf-8")]
     assert users == ["main.bicep"], "the tower network is the only network"

@@ -431,6 +431,7 @@ Cosmos DB, the SQL server, Key Vault and both storage accounts have **no open pu
 | `vnet-tower-<token>` | `10.10.0.0/16` | `snet-functions` `10.10.0.0/26` (`Microsoft.App/environments`), `snet-private-endpoints` `10.10.1.0/26` | `func-tools` and `func-commit` (virtual network integration); the private endpoints |
 
 - A Flex Consumption subnet is delegated to `Microsoft.App/environments`, is at least `/27` (`/26` for several apps) and can't be shared with private endpoints. The two function apps share `snet-functions`.
+- An app joins the subnet through the subnet's service association link (`legionservicelink`) and holds the link's lease while it joins. `func-commit` is therefore deployed after `func-tools` (`dependsOn`): concurrent joins fail with `Conflict` "Failed to acquire ServiceAssociationLinkLease".
 - The enclave has no network. No function app uses its storage, so the storage needs no private endpoint.
 
 #### Private DNS zones
@@ -910,6 +911,7 @@ Verified in a subscription whose Azure Policy forces private access on the data 
 - The policy leaves `publicNetworkAccess: SecuredByPerimeter` unchanged. A Container Apps job without a network, with a user-assigned managed identity, reads and writes Cosmos DB, Storage and Key Vault and logs in to SQL through an enforced perimeter with the subscription rule. A user token from outside gets HTTP 403.
 - A Flex Consumption app with virtual network integration reaches the associated Cosmos DB and SQL through their private endpoints (SQL sees the app's private address) and deploys with remote build to its private host storage.
 - With enforced associations, ARM still creates Cosmos DB containers, SQL databases, blob containers and Key Vault secrets.
+- Two Flex Consumption apps share one `/26` subnet when they join it one after the other; joined in parallel, one of them fails with `Failed to acquire ServiceAssociationLinkLease`. Re-deploying the network (inline subnets) and both apps keeps the service association link.
 - The SQL Microsoft Entra administrator of a managed identity uses its client ID as `sid` with `principalType: 'Application'`.
 
 Not verifiable without a subscription. Each is covered by a cloud validation in [12-validation.md](12-validation.md) and a fallback:
