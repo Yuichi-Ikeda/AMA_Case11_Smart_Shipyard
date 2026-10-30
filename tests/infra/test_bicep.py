@@ -44,6 +44,8 @@ RESERVED_NAMES = frozenset(
 RESERVED_SUBSTRINGS = ("MICROSOFT", "WINDOWS")
 RESERVED_PREFIX = "LOGIN"
 RESOURCE = re.compile(r"^resource \w+ '(?P<type>[^'@]+)@[^']+' = (?P<value>.*)$", re.MULTILINE)
+EXISTING = re.compile(r"^resource \w+ '(?P<type>[^'@]+)@[^']+' existing = (?:if \(.+\) )?\{$", re.MULTILINE)
+LOOP = re.compile(r"^  for (?P<item>\w+) in (?P<items>\w+): \{$", re.MULTILINE)
 BLOCK_END = re.compile(r"^[}\]]", re.MULTILINE)
 
 
@@ -178,6 +180,36 @@ def test_declared_resource_names_contain_no_reserved_words() -> None:
 
     assert "sql.bicep: 'AllowAzureServices'" in literals
     assert {where: _reserved_words(literal) for where, literal in literals.items() if _reserved_words(literal)} == {}
+
+
+def test_existing_references_do_not_redeclare_resources_of_the_same_file() -> None:
+    """Covers: DEP-01, DEP-02 (VAL-S01).
+
+    Symbolic-name templates (languageVersion 2.0) keep ``existing`` references, and ARM rejects a template that also
+    deploys the referenced resource ("defined multiple times in a template"); reference the deployed symbol instead.
+    """
+    clashes: list[str] = []
+    for path in bicep_files():
+        text = path.read_text(encoding="utf-8")
+        deployed: set[tuple[str, str]] = set()
+        for declaration in RESOURCE.finditer(text):
+            if declaration.group("type").startswith("Microsoft.Graph/"):
+                continue  # Graph objects have no ARM resource name
+            body = text[declaration.end() : BLOCK_END.search(text, declaration.end()).start()]
+            indent = "    " if declaration.group("value") == "[" else "  "
+            name = re.search(rf"^{indent}name: (.+)$", body, re.MULTILINE).group(1)
+            names = [name.strip("'")]
+            loop = LOOP.search(body)
+            if loop and name == loop.group("item") and f"var {loop.group('items')} = [" in text:
+                names = re.findall(r"'([^']+)'", bicep_block(text, f"var {loop.group('items')} = ["))
+            deployed.update((declaration.group("type"), item) for item in names)
+        for reference in EXISTING.finditer(text):
+            body = text[reference.end() : BLOCK_END.search(text, reference.end()).start()]
+            name = re.search(r"^  name: (.+)$", body, re.MULTILINE)
+            if name and (reference.group("type"), name.group(1).strip("'")) in deployed:
+                clashes.append(f"{path.name}: {reference.group()} {name.group(1)}")
+
+    assert clashes == []
 
 
 def test_bicepconfig_is_the_specified_configuration() -> None:

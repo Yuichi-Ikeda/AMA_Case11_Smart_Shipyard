@@ -23,11 +23,11 @@ param principalId string
 @allowed(['User', 'ServicePrincipal'])
 param principalType string
 
+// Read-only containers (seeded by postprovision.py); impact-summaries is declared on its own below.
 var containerNames = [
   'change-orders'
   'design-extracts'
   'reference'
-  'impact-summaries'
 ]
 
 resource storage 'Microsoft.Storage/storageAccounts@2025-01-01' = {
@@ -61,9 +61,13 @@ resource containers 'Microsoft.Storage/storageAccounts/blobServices/containers@2
   }
 ]
 
-resource impactSummaries 'Microsoft.Storage/storageAccounts/blobServices/containers@2025-01-01' existing = {
+// Deployed here rather than referenced as `existing`: ARM rejects a template that declares the same container twice.
+resource impactSummaries 'Microsoft.Storage/storageAccounts/blobServices/containers@2025-01-01' = {
   parent: blobService
   name: 'impact-summaries'
+  properties: {
+    publicAccess: 'None'
+  }
 }
 
 // R15
@@ -86,9 +90,6 @@ resource designAgentWriter 'Microsoft.Authorization/roleAssignments@2022-04-01' 
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.storageBlobDataContributor)
   }
-  dependsOn: [
-    containers
-  ]
 }
 
 // R17
