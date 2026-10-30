@@ -1,18 +1,24 @@
-"""Helpers of the infrastructure tests: hook loading, fake credentials, Bicep and APIM policy parsing (offline)."""
+"""Helpers of the infrastructure tests: hook loading, fake credentials, fake Azure SDK transport, Bicep and APIM policy
+parsing (offline)."""
 
 from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import re
 import sys
 import time
+import urllib.parse
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INFRA_DIR = REPO_ROOT / "infra"
@@ -79,6 +85,64 @@ class FakeCredential:
     def get_token(self, *scopes: str, **_: Any) -> FakeToken:
         self.scopes.append(scopes)
         return FakeToken(self.token_for_call(self.calls), int(time.time()) + self.lifetime)
+
+
+@dataclass
+class Sent:
+    method: str
+    path: str
+    query: dict[str, str]
+    headers: Any
+    body: bytes
+
+    def json(self) -> Any:
+        return json.loads(self.body)
+
+
+def sdk_transport(handler: Callable[[Sent], tuple[int, Any]]) -> tuple[Any, list[Sent]]:
+    """``RequestsTransport`` for Azure SDK clients; every request is recorded and answered by ``handler``."""
+    requests = pytest.importorskip("requests")
+    from azure.core.pipeline.transport import RequestsTransport
+    from requests.adapters import HTTPAdapter
+    from urllib3.response import HTTPResponse
+
+    recorded: list[Sent] = []
+
+    class FakeAdapter(HTTPAdapter):
+        def send(
+            self,
+            request: Any,
+            stream: bool = False,
+            timeout: Any = None,
+            verify: Any = True,
+            cert: Any = None,
+            proxies: Any = None,
+        ) -> Any:
+            body = request.body
+            if hasattr(body, "read"):
+                body = body.read()
+            elif body is not None and not isinstance(body, bytes | str):
+                body = b"".join(body)
+            if isinstance(body, str):
+                body = body.encode()
+            url = urllib.parse.urlsplit(request.url)
+            sent = Sent(
+                request.method,
+                urllib.parse.unquote(url.path),
+                dict(urllib.parse.parse_qsl(url.query)),
+                request.headers,
+                body or b"",
+            )
+            recorded.append(sent)
+            status, payload = handler(sent)
+            content = b"" if payload is None else json.dumps(payload).encode()
+            headers = {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(content))}
+            raw = HTTPResponse(body=io.BytesIO(content), headers=headers, status=status, preload_content=False)
+            return self.build_response(request, raw)
+
+    session = requests.Session()
+    session.mount("https://", FakeAdapter())
+    return RequestsTransport(session=session, session_owner=False), recorded
 
 
 def allowlist() -> dict[str, Any]:

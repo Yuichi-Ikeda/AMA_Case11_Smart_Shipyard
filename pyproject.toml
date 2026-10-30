@@ -37,6 +37,7 @@ pythonpath = [
   "src/yard_tools",
   "src/commit_api",
   "src/ui",
+  "src/data_seed",
   ".",
 ]
 asyncio_mode = "auto"

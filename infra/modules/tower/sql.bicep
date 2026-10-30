@@ -1,5 +1,8 @@
 // Azure SQL logical server (Entra-only) and the ledger database (08 §3.3, SEC-01).
-// The ledger table and the database user of id-commit-api are created by infra/hooks/postprovision.py.
+// Public network access is disabled: the commit API and the seeding job connect through the private endpoint
+// (08 §3.10, SEC-10). The ledger table and the database user of id-commit-api are created by the tower seeding job,
+// whose identity id-seed-tower is the server's Microsoft Entra administrator (08 §3.11).
+import { identityInfo } from '../shared/types.bicep'
 
 @description('Azure region.')
 param location string
@@ -12,15 +15,14 @@ param resourceToken string
 @description('Tags of every resource.')
 param tags object
 
-@description('Object ID of the deployer (Entra administrator of the server).')
-param principalId string
+@description('id-seed-tower: the Microsoft Entra administrator of the server.')
+param administrator identityInfo
 
-@description('Principal type of the deployer.')
-@allowed(['User', 'ServicePrincipal'])
-param principalType string
+@description('Resource ID of the private-endpoint subnet of the tower network.')
+param privateEndpointSubnetId string
 
-@description('Login name shown for the Entra administrator (deployer UPN or azd-deployer).')
-param administratorLogin string
+@description('Resource ID of the privatelink.database.windows.net zone.')
+param privateDnsZoneId string
 
 resource server 'Microsoft.Sql/servers@2023-08-01' = {
   name: 'sql-${resourceToken}'
@@ -28,27 +30,29 @@ resource server 'Microsoft.Sql/servers@2023-08-01' = {
   tags: tags
   properties: {
     minimalTlsVersion: '1.2'
-    publicNetworkAccess: 'Enabled'
+    publicNetworkAccess: 'Disabled'
     administrators: {
       administratorType: 'ActiveDirectory'
       azureADOnlyAuthentication: true
-      login: administratorLogin
-      sid: principalId
+      login: administrator.name
+      // Azure SQL identifies an application (here a managed identity) by its application (client) ID.
+      sid: administrator.clientId
       tenantId: tenant().tenantId
-      // The SQL API names a service principal administrator 'Application'.
-      principalType: principalType == 'User' ? 'User' : 'Application'
+      principalType: 'Application'
     }
   }
 }
 
-// Lets the Flex Consumption function app (no fixed outbound IP) reach the server. The 0.0.0.0 range, not the name,
-// allows connections from Azure; the portal's name AllowAllWindowsAzureIps contains the reserved word WINDOWS (08 §2.2).
-resource allowAzure 'Microsoft.Sql/servers/firewallRules@2023-08-01' = {
-  parent: server
-  name: 'AllowAzureServices'
-  properties: {
-    startIpAddress: '0.0.0.0'
-    endIpAddress: '0.0.0.0'
+module privateEndpoint '../shared/private-endpoint.bicep' = {
+  name: 'pe-${server.name}-sqlserver'
+  params: {
+    location: location
+    tags: tags
+    name: 'pe-${server.name}-sqlserver'
+    subnetId: privateEndpointSubnetId
+    targetId: server.id
+    groupId: 'sqlServer'
+    privateDnsZoneId: privateDnsZoneId
   }
 }
 

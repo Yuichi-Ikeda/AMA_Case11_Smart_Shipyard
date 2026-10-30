@@ -57,3 +57,18 @@ var guardrailContentFilters = [
 @export()
 @description('Placeholder image used until azd deploys the service image (08 §3.5).')
 var placeholderImage = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+@export()
+@description('Placeholder image of a Container Apps job until azd deploys the job image (08 §3.11); it exits at once.')
+var placeholderJobImage = 'mcr.microsoft.com/k8se/quickstart-jobs:latest'
+
+@export()
+@description('One subnet of a virtual network (08 §3.10).')
+type subnetInfo = {
+  @description('Subnet name.')
+  name: string
+  @description('Address prefix (CIDR).')
+  addressPrefix: string
+  @description('Service the subnet is delegated to, for example Microsoft.App/environments; omitted for none.')
+  delegation: string?
+}

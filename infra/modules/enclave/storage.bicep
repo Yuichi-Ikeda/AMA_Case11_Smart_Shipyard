@@ -1,5 +1,7 @@
 // Enclave storage account (08 §3.8): design data of the enclave, readable only by id-design-agent
-// (R15, R16) and the deployer (R17, seeding by postprovision.py). SEC-05.
+// (R15, R16) and id-seed-enclave (R17, seeding by the enclave seeding job). SEC-05.
+// Public network access is disabled; both identities run in the enclave network and use the private endpoint
+// (08 §3.10, SEC-10).
 import { roles } from '../shared/types.bicep'
 
 @description('Azure region.')
@@ -16,14 +18,16 @@ param tags object
 @description('Principal ID of id-design-agent (R15 reader on the account, R16 contributor on impact-summaries).')
 param designAgentPrincipalId string
 
-@description('Object ID of the deployer (R17, seeding).')
-param principalId string
+@description('Principal ID of id-seed-enclave (R17, seeding).')
+param seedPrincipalId string
 
-@description('Principal type of the deployer.')
-@allowed(['User', 'ServicePrincipal'])
-param principalType string
+@description('Resource ID of the private-endpoint subnet of the enclave network.')
+param privateEndpointSubnetId string
 
-// Read-only containers (seeded by postprovision.py); impact-summaries is declared on its own below.
+@description('Resource ID of the enclave privatelink.blob zone.')
+param privateDnsZoneId string
+
+// Read-only containers (seeded by the enclave seeding job); impact-summaries is declared on its own below.
 var containerNames = [
   'change-orders'
   'design-extracts'
@@ -43,6 +47,24 @@ resource storage 'Microsoft.Storage/storageAccounts@2025-01-01' = {
     allowBlobPublicAccess: false
     minimumTlsVersion: 'TLS1_2'
     supportsHttpsTrafficOnly: true
+    publicNetworkAccess: 'Disabled'
+    networkAcls: {
+      defaultAction: 'Deny'
+      bypass: 'None'
+    }
+  }
+}
+
+module privateEndpoint '../shared/private-endpoint.bicep' = {
+  name: 'pe-${storage.name}-blob'
+  params: {
+    location: location
+    tags: tags
+    name: 'pe-${storage.name}-blob'
+    subnetId: privateEndpointSubnetId
+    targetId: storage.id
+    groupId: 'blob'
+    privateDnsZoneId: privateDnsZoneId
   }
 }
 
@@ -93,12 +115,12 @@ resource designAgentWriter 'Microsoft.Authorization/roleAssignments@2022-04-01' 
 }
 
 // R17
-resource deployerContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+resource seedContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: storage
-  name: guid(storage.id, principalId, roles.storageBlobDataContributor)
+  name: guid(storage.id, seedPrincipalId, roles.storageBlobDataContributor)
   properties: {
-    principalId: principalId
-    principalType: principalType
+    principalId: seedPrincipalId
+    principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.storageBlobDataContributor)
   }
 }

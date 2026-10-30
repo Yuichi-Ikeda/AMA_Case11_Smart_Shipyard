@@ -1,4 +1,5 @@
 // Cosmos DB (serverless, Entra-only) with the operational containers and data-plane roles (08 §3.3, R03-R05).
+// Public network access is disabled; apps and the seeding job use the private endpoint (08 §3.10, SEC-10).
 
 @description('Azure region.')
 param location string
@@ -20,8 +21,14 @@ param commitApiPrincipalId string
 @description('Principal ID of id-yard-tools (Data Reader on the database, R05).')
 param yardToolsPrincipalId string
 
-@description('Object ID of the deployer (Data Contributor on the database for seeding, R04).')
-param principalId string
+@description('Principal ID of id-seed-tower (Data Contributor on the database for seeding, R04).')
+param seedPrincipalId string
+
+@description('Resource ID of the private-endpoint subnet of the tower network.')
+param privateEndpointSubnetId string
+
+@description('Resource ID of the privatelink.documents.azure.com zone.')
+param privateDnsZoneId string
 
 var databaseName = 'shipyard'
 
@@ -71,7 +78,20 @@ resource account 'Microsoft.DocumentDB/databaseAccounts@2025-04-15' = {
     disableLocalAuth: true
     disableKeyBasedMetadataWriteAccess: true
     minimalTlsVersion: 'Tls12'
-    publicNetworkAccess: 'Enabled'
+    publicNetworkAccess: 'Disabled'
+  }
+}
+
+module privateEndpoint '../shared/private-endpoint.bicep' = {
+  name: 'pe-${account.name}-sql'
+  params: {
+    location: location
+    tags: tags
+    name: 'pe-${account.name}-sql'
+    subnetId: privateEndpointSubnetId
+    targetId: account.id
+    groupId: 'Sql'
+    privateDnsZoneId: privateDnsZoneId
   }
 }
 
@@ -109,7 +129,7 @@ var assignments = [
   { principalId: orchestratorPrincipalId, roleId: dataContributorRoleId, scope: '${databaseScope}/colls/runs' }
   { principalId: orchestratorPrincipalId, roleId: dataContributorRoleId, scope: '${databaseScope}/colls/checkpoints' }
   { principalId: commitApiPrincipalId, roleId: dataContributorRoleId, scope: databaseScope }
-  { principalId: principalId, roleId: dataContributorRoleId, scope: databaseScope }
+  { principalId: seedPrincipalId, roleId: dataContributorRoleId, scope: databaseScope }
   { principalId: yardToolsPrincipalId, roleId: dataReaderRoleId, scope: databaseScope }
 ]
 

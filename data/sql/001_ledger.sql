@@ -1,6 +1,7 @@
 -- Smart Shipyard (Case 11): schedule ledger of the Commit API (Specification/05-data-model-and-mock-data.md §3).
--- Executed by infra/hooks/postprovision.py on every `azd provision`; every batch is idempotent.
--- Batches are separated by lines that contain only GO (split by the hook, not sent to the server).
+-- Executed by the tower seeding job (src/data_seed, Specification/08-infrastructure.md §3.11) on every deploy of the
+-- data-seed service; every batch is idempotent.
+-- Batches are separated by lines that contain only GO (split by the job, not sent to the server).
 -- The append-only ledger table rejects UPDATE, DELETE and TRUNCATE by design (VAL-C08).
 
 IF SCHEMA_ID(N'ledger') IS NULL EXEC(N'CREATE SCHEMA ledger');

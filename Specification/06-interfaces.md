@@ -501,7 +501,7 @@ All services read configuration from environment variables through `config.Setti
 | `AZURE_CLIENT_ID` | every Azure service | client ID of the service's own managed identity | — (developer credential) |
 | `ORCHESTRATOR_CLIENT_ID` | orchestrator, commit-api | `id-orchestrator` client ID | — |
 | `RISK_CLIENT_ID`, `NEGOTIATION_CLIENT_ID`, `SAFETY_CLIENT_ID`, `SCHEDULE_CLIENT_ID` | orchestrator | client IDs of `id-agent-*` | — |
-| `COSMOS_ENDPOINT`, `COSMOS_DATABASE` | orchestrator, yard-tools, commit-api, hooks | account endpoint, `shipyard` | —, `shipyard` |
+| `COSMOS_ENDPOINT`, `COSMOS_DATABASE` | orchestrator, yard-tools, commit-api, tower seeding job | account endpoint, `shipyard` | —, `shipyard` |
 | `SEARCH_ENDPOINT`, `SEARCH_INDEX` | orchestrator, hooks | `https://<search>.search.windows.net`, `shipyard-knowledge` | —, `shipyard-knowledge` |
 | `FOUNDRY_PROJECT_ENDPOINT` | evals, optional hosted agent | tower Foundry project endpoint | — |
 | `AZURE_OPENAI_ENDPOINT` | orchestrator (tower), design-agent (enclave) | `https://<ai-services>.openai.azure.com/` of the respective Foundry resource | — |
@@ -520,10 +520,15 @@ All services read configuration from environment variables through `config.Setti
 | `UI_CLIENT_ID`, `UI_APP_ID_URI` | ui | `shipyard-ui` client ID (SPA + OBO client) and identifier URI (SPA scope `<UI_APP_ID_URI>/user_impersonation`) | — |
 | `ORCHESTRATOR_URL` | ui | `https://<orchestrator>.internal.<env-domain>` | `http://127.0.0.1:8088` |
 | `PUBLIC_BASE_URL` | design-agent, partners | the app's own public URL `https://<fqdn>` (used in agent cards) | `http://127.0.0.1:<port>` |
-| `ENCLAVE_BLOB_ENDPOINT` | design-agent, hooks | `https://<enclave-storage>.blob.core.windows.net/` | — (reads `data/enclave`) |
-| `SQL_SERVER`, `SQL_DATABASE` | commit-api, hooks | `<server>.database.windows.net`, `shipyard-ledger` | — (SQLite `ledger.db`) |
+| `ENCLAVE_BLOB_ENDPOINT` | design-agent, enclave seeding job | `https://<enclave-storage>.blob.core.windows.net/` | — (reads `data/enclave`) |
+| `SQL_SERVER`, `SQL_DATABASE` | commit-api, tower seeding job | `<server>.database.windows.net`, `shipyard-ledger` | — (SQLite `ledger.db`) |
+| `SEED_TARGET` | seeding jobs (read by `shipyard_seed.job`, not by `Settings`) | `tower` or `enclave` | — |
+| `COMMIT_API_IDENTITY_NAME`, `COMMIT_API_CLIENT_ID` | tower seeding job | name and client ID of `id-commit-api` (its SQL user) | — |
+| `SEED_ENCLAVE_DOCUMENTS` | enclave seeding job, per execution | set by the postdeploy hook (08 §3.11) | — |
 | `ALLOWED_CLIENT_IDS` | design-agent | `id-orchestrator` client ID | — |
 
 In-process mode (`scripts/run_local.py` without `--serve`, and the integration tests) needs none of the URL variables: adapters call the components directly.
 
 Function apps additionally need the identity-based host settings `AzureWebJobsStorage__accountName`, `AzureWebJobsStorage__credential=managedidentity` and `AzureWebJobsStorage__clientId` (08 §3).
+
+Endpoints keep their public host names in Azure. Cosmos DB, SQL, Key Vault and the storage accounts resolve to private endpoints inside the tower and enclave networks (08 §3.10), so no variable changes with the network.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -43,6 +44,9 @@ RESERVED_NAMES = frozenset(
 )
 RESERVED_SUBSTRINGS = ("MICROSOFT", "WINDOWS")
 RESERVED_PREFIX = "LOGIN"
+# Types whose names ARM accepts with reserved words; azd >= 1.24.2 skips them (azure-dev #7819). The private DNS zone
+# names are mandated by Private Link, e.g. privatelink.database.windows.net.
+AZD_EXEMPT_TYPES = ("Microsoft.Network/privateDnsZones",)
 RESOURCE = re.compile(r"^resource \w+ '(?P<type>[^'@]+)@[^']+' = (?P<value>.*)$", re.MULTILINE)
 EXISTING = re.compile(r"^resource \w+ '(?P<type>[^'@]+)@[^']+' existing = (?:if \(.+\) )?\{$", re.MULTILINE)
 LOOP = re.compile(r"^  for (?P<item>\w+) in (?P<items>\w+): \{$", re.MULTILINE)
@@ -150,8 +154,14 @@ def test_predicted_resource_names_pass_the_azd_reserved_name_check(tmp_path: Pat
 
     assert snapshot.returncode == 0, snapshot.stdout + snapshot.stderr
     resources = json.loads((tmp_path / "preflight.snapshot.json").read_text(encoding="utf-8"))["predictedResources"]
-    names = {f"{resource['type']} {resource.get('name')}": resource.get("name") or "" for resource in resources}
-    assert "Microsoft.Sql/servers/firewallRules" in {resource["type"] for resource in resources}
+    names = {
+        f"{resource['type']} {resource.get('name')}": resource.get("name") or ""
+        for resource in resources
+        if not any(resource["type"].lower().startswith(exempt.lower()) for exempt in AZD_EXEMPT_TYPES)
+    }
+    types = {resource["type"] for resource in resources}
+    assert "Microsoft.Sql/servers/firewallRules" not in types, "the SQL server has no public endpoint (SEC-10)"
+    assert {"Microsoft.Network/privateEndpoints", "Microsoft.Network/privateDnsZones", "Microsoft.App/jobs"} <= types
     # Names that are still expressions (the guid() names of role assignments) are skipped, as azd does.
     violations = {key: _reserved_words(name) for key, name in names.items() if not name.startswith("[")}
     assert {key: words for key, words in violations.items() if words} == {}
@@ -178,7 +188,7 @@ def test_declared_resource_names_contain_no_reserved_words() -> None:
                 # An interpolation stands for unknown text; the literal parts alone must not be reserved words.
                 literals[f"{path.name}: {name.group(1)}"] = re.sub(r"\$\{[^}]*\}", "-", name.group(1).strip("'"))
 
-    assert "sql.bicep: 'AllowAzureServices'" in literals
+    assert "private-endpoint.bicep: 'default'" in literals
     assert {where: _reserved_words(literal) for where, literal in literals.items() if _reserved_words(literal)} == {}
 
 
@@ -291,18 +301,21 @@ def test_outputs_are_the_specified_outputs_and_contain_no_secrets() -> None:
     outputs = _bicep_outputs(text)
 
     assert outputs == _spec_outputs()
-    assert len(outputs) == len(set(outputs)) == 47
+    assert len(outputs) == len(set(outputs)) == 49
     assert not re.search(r"listKeys|listConnectionStrings|@secure\(\)\s*output", text)
     output_lines = [line for line in text.splitlines() if line.startswith("output ")]
     assert all(" string = " in line for line in output_lines)
 
 
-def test_hooks_read_only_outputs_of_main_bicep(postprovision: ModuleType, postdown: ModuleType) -> None:
+def test_hooks_read_only_outputs_of_main_bicep(
+    postprovision: ModuleType, postdeploy: ModuleType, postdown: ModuleType
+) -> None:
     """Covers: DATA-01, DEP-05 (VAL-C01, VAL-C07)."""
     outputs = set(_bicep_outputs(_main()))
     azd_values = {"AZURE_SUBSCRIPTION_ID", "AZURE_ENV_NAME", "AZURE_PRINCIPAL_ID", "AZURE_PRINCIPAL_TYPE"}
 
     assert set(postprovision.REQUIRED_OUTPUTS) - azd_values <= outputs
+    assert set(postdeploy.REQUIRED_OUTPUTS) - azd_values <= outputs
     assert {"ENTRA_MODE", "SEARCH_INDEX", "UI_URL", "ENTRA_APP_UNIQUE_NAMES", "AZURE_TENANT_ID"} <= outputs
     assert "ENTRA_APP_UNIQUE_NAMES" in Path(postdown.__file__).read_text(encoding="utf-8")
 
@@ -396,6 +409,8 @@ def test_service_configuration_is_the_specified_configuration() -> None:
         "partners": bicep_env(bicep_block(_module_text("partners/partners.bicep"), "var partnersEnv")),
         "yard-tools": function_common | bicep_env(bicep_block(main, "module yardTools '")),
         "commit-api": function_common | bicep_env(bicep_block(main, "module commitApi '")),
+        "data-seed": bicep_env(bicep_block(main, "module dataSeed '")),
+        "caj-seed-enclave": bicep_env(bicep_block(_module_text("enclave/enclave.bicep"), "var seedJobEnv")),
     }
     rows = table_rows(spec_section("## 7. Service configuration"))
     assert [backticked(row[0])[0] for row in rows] == list(blocks)
@@ -414,3 +429,165 @@ def test_service_configuration_is_the_specified_configuration() -> None:
         for name, value in specified.items():
             if value and "<" not in value and actual[name].startswith("'"):
                 assert actual[name] == f"'{value}'", f"{service}: {name}"
+
+
+# Private networking (08 §3.10, SEC-10) and the seeding jobs (08 §3.11)
+AZURE_CLOUD_SUFFIXES = {
+    "${environment().suffixes.storage}": "core.windows.net",
+    "${environment().suffixes.sqlServerHostname}": ".database.windows.net",
+}
+PRIVATE_MODULES = {
+    "cosmos-<token>": "tower/cosmos.bicep",
+    "sql-<token>": "tower/sql.bicep",
+    "kv-<token>": "tower/keyvault.bicep",
+    "st<token>": "tower/function-storage.bicep",
+    "stenc<token>": "enclave/storage.bicep",
+}
+SUBNET = re.compile(
+    r"\{ name: '(?P<name>[\w-]+)', addressPrefix: '(?P<prefix>[\d./]+)'(?:, delegation: '(?P<delegation>[\w./]+)')? \}"
+)
+
+
+def _zone_name(expression: str) -> str:
+    name = expression.strip("'")
+    for placeholder, value in AZURE_CLOUD_SUFFIXES.items():
+        name = name.replace(placeholder, value)
+    return name
+
+
+def _group_ids(text: str) -> set[str]:
+    groups = set(re.findall(r"groupId: '(\w+)'", text))
+    for loop in re.findall(r"for groupId in \[([^\]]+)\]", text):
+        groups.update(re.findall(r"'(\w+)'", loop))
+    return groups
+
+
+def _subnets(block: str) -> dict[str, tuple[ipaddress.IPv4Network, str | None]]:
+    return {
+        match["name"]: (ipaddress.IPv4Network(match["prefix"]), match["delegation"]) for match in SUBNET.finditer(block)
+    }
+
+
+def _spec_subnets(cell: str) -> dict[str, tuple[ipaddress.IPv4Network, str | None]]:
+    tokens = backticked(cell)
+    subnets: dict[str, tuple[ipaddress.IPv4Network, str | None]] = {}
+    for index, token in enumerate(tokens):
+        if token.startswith("snet-"):
+            delegation = tokens[index + 2] if index + 2 < len(tokens) and "/" in tokens[index + 2] else None
+            delegation = delegation if delegation and not delegation[0].isdigit() else None
+            subnets[token] = (ipaddress.IPv4Network(tokens[index + 1]), delegation)
+    return subnets
+
+
+def test_data_services_are_reached_only_through_private_endpoints() -> None:
+    """Covers: SEC-10, SEC-05, SEC-01 (VAL-S01, VAL-C02)."""
+    main = _main()
+    everything = "\n".join(path.read_text(encoding="utf-8") for path in bicep_files())
+    assert "firewallRules" not in everything, "no SQL firewall rule: the server has no public endpoint"
+    assert "virtualNetworkPeerings" not in everything, "the tower and enclave networks are not connected"
+
+    specified: dict[str, set[str]] = {}
+    zones: dict[str, set[str]] = {"tower": set(), "enclave": set()}
+    for row in table_rows(spec_section("#### Private endpoints")):
+        resource = backticked(row[0])[0]
+        specified[resource] = set(backticked(row[1]))
+        zones[row[3].strip()].update(backticked(row[2]))
+    assert set(specified) == set(PRIVATE_MODULES)
+    for resource, module in PRIVATE_MODULES.items():
+        text = _module_text(module)
+        assert "publicNetworkAccess: 'Disabled'" in text and "'Enabled'" not in text, module
+        assert "module privateEndpoint" in text or "module privateEndpoints" in text, module
+        assert _group_ids(text) == specified[resource], module
+    for storage in ("tower/function-storage.bicep", "enclave/storage.bicep"):
+        assert "defaultAction: 'Deny'" in _module_text(storage) and "bypass: 'None'" in _module_text(storage)
+
+    zone_names = {
+        key: _zone_name(value)
+        for key, value in re.findall(
+            r"^  (\w+): ('[^']+')$", bicep_block(main, "var privateDnsZoneNames"), re.MULTILINE
+        )
+    }
+    assert set(zone_names.values()) == zones["tower"]
+    enclave = _module_text("enclave/enclave.bicep")
+    enclave_zone = re.search(r"^var blobDnsZoneName = ('[^']+')$", enclave, re.MULTILINE)
+    assert enclave_zone and {_zone_name(enclave_zone.group(1))} == zones["enclave"]
+    for module, keys in {
+        "keyVault": ["vault"],
+        "cosmos": ["cosmos"],
+        "sql": ["sql"],
+        "functionStorage": ["blob", "queue", "table"],
+    }.items():
+        block = bicep_block(main, f"module {module} '")
+        assert "subnetIds['snet-private-endpoints']" in block, module
+        assert {key for key in zone_names if f"privateDnsZoneNames.{key}]" in block} == set(keys), module
+    assert "privateEndpointSubnetId: network.outputs.subnetIds['snet-private-endpoints']" in enclave
+
+
+def test_apps_reach_the_private_endpoints_through_their_networks() -> None:
+    """Covers: SEC-10, SEC-09, SEC-05, NFR-04 (VAL-S01, VAL-C02)."""
+    main = _main()
+    enclave = _module_text("enclave/enclave.bicep")
+    networks = {
+        "tower": (bicep_block(main, "module towerNetwork '"), "vnet-tower-"),
+        "enclave": (bicep_block(enclave, "module network '"), "vnet-enclave-"),
+    }
+    spec_rows = {backticked(row[0])[0]: row for row in table_rows(spec_section("#### Virtual networks"))}
+    spaces = []
+    for label, (block, prefix) in networks.items():
+        space = ipaddress.IPv4Network(re.search(r"addressPrefix: '([\d./]+)'\n", block).group(1))
+        subnets = _subnets(block)
+        row = spec_rows[f"{prefix}<token>"]
+        assert ipaddress.IPv4Network(backticked(row[1])[0]) == space, label
+        assert _spec_subnets(row[2]) == subnets, label
+        assert all(subnet.subnet_of(space) for subnet, _ in subnets.values()), label
+        prefixes = [subnet for subnet, _ in subnets.values()]
+        assert not any(a.overlaps(b) for i, a in enumerate(prefixes) for b in prefixes[i + 1 :]), label
+        assert subnets["snet-private-endpoints"][1] is None, "private endpoints need an undelegated subnet"
+        assert subnets["snet-apps"][1] == "Microsoft.App/environments" and subnets["snet-apps"][0].prefixlen <= 27
+        spaces.append(space)
+    assert not spaces[0].overlaps(spaces[1])
+
+    functions = _subnets(networks["tower"][0])["snet-functions"]
+    assert functions[1] == "Microsoft.App/environments" and functions[0].prefixlen <= 26, "two Flex apps share it"
+    for module in ("yardTools", "commitApi"):
+        assert "virtualNetworkSubnetId: subnetIds['snet-functions']" in bicep_block(main, f"module {module} '")
+    assert "virtualNetworkSubnetId: virtualNetworkSubnetId" in _module_text("tower/function-app.bicep")
+    assert "infrastructureSubnetId: subnetIds['snet-apps']" in bicep_block(main, "module towerEnv '")
+    assert "infrastructureSubnetId: network.outputs.subnetIds['snet-apps']" in bicep_block(
+        enclave, "module containerEnv '"
+    )
+    partners_env = bicep_block(_module_text("partners/partners.bicep"), "module containerEnv '")
+    assert "infrastructureSubnetId" not in partners_env, "the partner app reaches no private resource"
+    environment = _module_text("shared/container-env.bicep")
+    assert "infrastructureSubnetId: infrastructureSubnetId" in environment
+    assert "internal: false" in environment, "external ingress stays public; internal ingress stays internal (SEC-09)"
+
+
+def test_seeding_jobs_replace_the_deployer_on_private_data() -> None:
+    """Covers: SEC-10, SEC-02, SEC-05, DATA-01 (VAL-S01, VAL-C02)."""
+    main = _main()
+    enclave = _module_text("enclave/enclave.bicep")
+    tower_job = bicep_block(main, "module dataSeed '")
+    assert "environmentId: towerEnv.outputs.id" in tower_job
+    assert "identity: ids['seed-tower']" in tower_job
+    assert "serviceName: 'data-seed'" in tower_job and "exists: dataSeedExists" in tower_job
+    enclave_job = bicep_block(enclave, "module seedJob '")
+    assert "environmentId: containerEnv.outputs.id" in enclave_job and "identity: seed" in enclave_job
+    assert "serviceName" not in enclave_job, "azd deploys no image to the enclave job; the hook runs it"
+
+    cosmos = _module_text("tower/cosmos.bicep")
+    assert "{ principalId: seedPrincipalId, roleId: dataContributorRoleId, scope: databaseScope }" in cosmos
+    assert "param principalId " not in cosmos, "the deployer has no Cosmos DB data role"
+    assert "seedPrincipalId: ids['seed-tower'].principalId" in bicep_block(main, "module cosmos '")
+    sql = _module_text("tower/sql.bicep")
+    assert "sid: administrator.clientId" in sql and "principalType: 'Application'" in sql
+    assert "azureADOnlyAuthentication: true" in sql
+    assert "administrator: ids['seed-tower']" in bicep_block(main, "module sql '")
+    storage = _module_text("enclave/storage.bicep")
+    assert "param principalId " not in storage, "the deployer has no enclave storage role (SEC-05)"
+    assert "principalId: seedPrincipalId" in storage and "seedPrincipalId: seed.principalId" in enclave
+    assert "ids['seed-tower'].principalId" in bicep_block(main, "module registry '")
+    assert "principalId: seed.principalId" in bicep_block(enclave, "module seedAcrPull '")
+    job = _module_text("shared/container-job.bicep")
+    assert "triggerType: 'Manual'" in job and "replicaRetryLimit: 0" in job
+    assert "image: exists ? fetchImage.outputs.containers[0].image : placeholderJobImage" in job

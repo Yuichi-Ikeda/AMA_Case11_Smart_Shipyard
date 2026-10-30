@@ -91,7 +91,7 @@ Format: context → decision → consequences. Status values: *Accepted*, *Super
 
 **Status:** Accepted
 
-**Decision.** One serverless account with `disableLocalAuth: true` and one database `shipyard`. Containers and partition keys are defined in `store.CONTAINERS` and mirrored in Bicep, which creates every container (data-plane RBAC cannot create containers). The four agent identities get **no** Cosmos DB role: they read yard data only through the read-only MCP yard tools. The Orchestrator identity gets *Data Contributor* scoped to the `proposals`, `runs` and `checkpoints` containers only, and passes an existing container client to `CosmosCheckpointStorage`. The Commit API gets *Data Contributor* on the database (it applies schedules, writes permits and reseeds). Yard tools get *Data Reader* on the database. The deployer gets *Data Contributor* for seeding.
+**Decision.** One serverless account with `disableLocalAuth: true` and one database `shipyard`. Containers and partition keys are defined in `store.CONTAINERS` and mirrored in Bicep, which creates every container (data-plane RBAC cannot create containers). The four agent identities get **no** Cosmos DB role: they read yard data only through the read-only MCP yard tools. The Orchestrator identity gets *Data Contributor* scoped to the `proposals`, `runs` and `checkpoints` containers only, and passes an existing container client to `CosmosCheckpointStorage`. The Commit API gets *Data Contributor* on the database (it applies schedules, writes permits and reseeds). Yard tools get *Data Reader* on the database. The tower seeding job identity (`id-seed-tower`) gets *Data Contributor* for seeding; the deployer gets no data-plane role ([ADR-16](#adr-16)).
 
 **Consequences.** Every yard-data read by an agent is a visible, attributable MCP tool call (`tool.call` events). The Orchestrator cannot change schedules or permits even if its code is compromised.
 
@@ -146,3 +146,27 @@ Format: context → decision → consequences. Status values: *Accepted*, *Super
 **Status:** Accepted
 
 **Decision.** The UI container serves a dependency-free static SPA (HTML, CSS, vanilla JavaScript, MSAL.js vendored from npm at image build time) and a FastAPI BFF. The BFF holds the OBO logic, proxies SSE from the internal Orchestrator, and serves runtime configuration (`/api/config`). SSE is consumed with `fetch()` streaming, so the `Authorization` header can be sent.
+
+<a id="adr-16"></a>
+## ADR-16 — Private endpoints for the data services; seeding inside the networks
+
+**Status:** Accepted
+
+**Context.** Tenants commonly enforce private PaaS access with Azure Policy. A *Modify* policy, for example, sets `publicNetworkAccess` to `Disabled` on SQL servers, storage accounts, Key Vaults and Cosmos DB accounts when they are created or updated. With public endpoints, such a policy breaks the deployment (SQL firewall rules can no longer be created) and every data-plane call from the function apps and from the deployer's machine.
+
+**Decision.**
+
+1. Cosmos DB, the SQL server, Key Vault and both storage accounts set `publicNetworkAccess: Disabled` themselves and are reached through private endpoints with private DNS zones ([08 §3.10](08-infrastructure.md#310-networking)). The SQL server has no firewall rule.
+2. The tower gets `vnet-tower`: the tower Container Apps environment and the two Flex Consumption apps (virtual network integration) run in it, next to the tower private endpoints. The enclave gets its own `vnet-enclave` for its environment and the enclave storage endpoint. The networks are not peered, so the enclave boundary (SEC-05) also holds at the network level.
+3. Seeding moves into the networks: two manually triggered Container Apps jobs, one per network, with their own identities (`id-seed-tower`, `id-seed-enclave`) seed Cosmos DB, the SQL ledger and the enclave storage ([08 §3.11](08-infrastructure.md#311-data-seeding-jobs)). The `data-seed` postdeploy hook starts them after `azd deploy`. `id-seed-tower` is the SQL server's Microsoft Entra administrator. The deployer keeps no data-plane role on these services.
+4. The enclave documents never enter an image or a build context: the hook passes them to one execution of the enclave job.
+5. AI Search, Foundry, Container Registry and API Management stay public with Entra or key authentication. The partner environment has no network.
+
+**Consequences.**
+
+- `azd up` works unchanged in tenants that enforce private data services, without exemptions or opt-out tags.
+- Seeding needs no client IP firewall rule and no data-plane role for the deployer. A seeding failure is diagnosed in the job's execution history, and re-running the postdeploy hook repeats it idempotently.
+- Additional cost: seven private endpoints and seven private DNS zones (about USD 50/month in total).
+- A Container Apps environment can't be moved into a network after creation, so an environment from an earlier version must be deleted (`azd down --purge`) before the first deployment with networking.
+- A Container Apps environment in a network creates a public IP for outbound traffic. In tenants whose policy adds IP tags to public IPs, this needs the subscription feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress` (registration needs approval); the preprovision hook detects this and names the remedy.
+- Production extensions, such as hub-spoke networking, Azure Firewall egress control and private endpoints for the AI services, AI Search, Container Registry and API Management, remain out of scope (01 §4).

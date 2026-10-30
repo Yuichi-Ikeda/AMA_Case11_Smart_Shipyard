@@ -25,6 +25,11 @@ def postprovision() -> ModuleType:
 
 
 @pytest.fixture(scope="session")
+def postdeploy() -> ModuleType:
+    return load_hook("postdeploy")
+
+
+@pytest.fixture(scope="session")
 def postdown() -> ModuleType:
     return load_hook("postdown")
 

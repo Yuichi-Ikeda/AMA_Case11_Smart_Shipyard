@@ -1,4 +1,5 @@
-// Storage account of the Functions hosts and deployment packages (08 §3.6, R14).
+// Storage account of the Functions hosts and deployment packages (08 §3.6, R14), reached through private endpoints
+// for blob, queue and table from the function apps' subnet (08 §3.10, SEC-10).
 import { roles } from '../shared/types.bicep'
 
 @description('Azure region.')
@@ -14,6 +15,12 @@ param tags object
 
 @description('Principal IDs of the function app identities (id-yard-tools, id-commit-api).')
 param functionPrincipalIds string[]
+
+@description('Resource ID of the private-endpoint subnet of the tower network.')
+param privateEndpointSubnetId string
+
+@description('Private DNS zone IDs of the blob, queue and table endpoints.')
+param privateDnsZoneIds { blob: string, queue: string, table: string }
 
 var deploymentContainers = [
   'deploy-yard-tools'
@@ -40,6 +47,11 @@ resource storage 'Microsoft.Storage/storageAccounts@2025-01-01' = {
     minimumTlsVersion: 'TLS1_2'
     defaultToOAuthAuthentication: true
     supportsHttpsTrafficOnly: true
+    publicNetworkAccess: 'Disabled'
+    networkAcls: {
+      defaultAction: 'Deny'
+      bypass: 'None'
+    }
   }
 }
 
@@ -69,6 +81,21 @@ resource storageRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
       principalId: assignment.principalId
       principalType: 'ServicePrincipal'
       roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', assignment.roleId)
+    }
+  }
+]
+
+module privateEndpoints '../shared/private-endpoint.bicep' = [
+  for groupId in ['blob', 'queue', 'table']: {
+    name: 'pe-${storage.name}-${groupId}'
+    params: {
+      location: location
+      tags: tags
+      name: 'pe-${storage.name}-${groupId}'
+      subnetId: privateEndpointSubnetId
+      targetId: storage.id
+      groupId: groupId
+      privateDnsZoneId: privateDnsZoneIds[groupId]
     }
   }
 ]

@@ -2,7 +2,8 @@
 
 Validation only: the hook changes nothing except resource provider registration. It checks the Python version and
 the azd environment, the ``ENTRA_MODE=existing`` values, registers the resource providers, verifies that the
-configured models are available in the region (NFR-08) and warns about soft-deleted resources of this environment.
+configured models are available in the region (NFR-08), checks that no Azure Policy blocks the public IP of the
+network-integrated Container Apps environments (SEC-10) and warns about soft-deleted resources of this environment.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from hooklib import HookError
 
 PROVIDERS_API_VERSION = "2021-04-01"
 COGNITIVE_API_VERSION = "2024-10-01"
+FEATURES_API_VERSION = "2021-07-01"
+POLICY_API_VERSION = "2023-04-01"
 SOFT_DELETED_SOURCES: tuple[tuple[str, str, str], ...] = (
     ("Key Vault", "providers/Microsoft.KeyVault/deletedVaults", "2023-07-01"),
     ("Foundry (Cognitive Services) account", "providers/Microsoft.CognitiveServices/deletedAccounts", "2024-10-01"),
@@ -165,8 +168,51 @@ def check_model_availability(
     return f"{requests[0].sku} in {location}: {deployments}{quota}"
 
 
+def check_public_ip_policy(arm: hooklib.RestClient, subscription_id: str) -> str:
+    """Step 5: the Container Apps environments in the networks create a public IP for outbound traffic (08 §3.10).
+
+    When an enforced Azure Policy adds IP tags to public IPs, creating that IP needs the subscription feature
+    ``Microsoft.Network/AllowBringYourOwnPublicIpAddress`` (registration needs approval); without it the environment
+    fails late in provisioning, so the hook fails first with the remedy.
+    """
+    feature_path = hooklib.feature_path(subscription_id)
+    try:
+        feature = arm.get_json(feature_path, {"api-version": FEATURES_API_VERSION})
+        state = str((feature.get("properties") or {}).get("state") or "unknown")
+    except HookError:
+        state = "unknown"
+    if state.lower() == "registered":
+        return f"feature {hooklib.PUBLIC_IP_TAG_FEATURE} is registered"
+    policy_base = f"/subscriptions/{subscription_id}/providers/Microsoft.Authorization"
+    params = {"api-version": POLICY_API_VERSION}
+    try:
+        custom = arm.list_all(f"{policy_base}/policyDefinitions", {**params, "$filter": "policyType eq 'Custom'"})
+        assignments = arm.list_all(f"{policy_base}/policyAssignments", {**params, "$filter": "atScope()"})
+        policies = hooklib.public_ip_tag_policies(
+            assignments, custom, lambda definition_id: arm.get_json(definition_id, params)
+        )
+    except HookError as error:
+        hooklib.log(
+            "public IP policy",
+            f"WARNING cannot read the policy assignments ({hooklib.short_error(error)}); if a policy adds IP tags "
+            f"to public IPs, the Container Apps environments need the feature {hooklib.PUBLIC_IP_TAG_FEATURE}",
+        )
+        return "not checked"
+    if not policies:
+        return "no Azure Policy adds IP tags to public IPs"
+    found = "; ".join(f"'{policy.assignment}' ({policy.definition}: {policy.ip_tags})" for policy in policies)
+    raise HookError(
+        f"Azure Policy {found} adds IP tags to every public IP. The Container Apps environments in the tower and "
+        "enclave networks create a public IP for outbound traffic, and a tagged public IP needs the subscription "
+        f"feature {hooklib.PUBLIC_IP_TAG_FEATURE} (state: {state}; its registration needs approval). Register it "
+        "(Azure portal > Subscriptions > Preview features, or `POST https://management.azure.com"
+        f"{feature_path}/register?api-version={FEATURES_API_VERSION}`), wait until the state is Registered and run "
+        "`azd provision` again, or ask the policy owner for an exemption (Specification/08-infrastructure.md §3.10)."
+    )
+
+
 def warn_soft_deleted(arm: hooklib.RestClient, subscription_id: str, environment_name: str, location: str) -> str:
-    """Step 5: soft-deleted resources of this environment block re-provisioning with the same names."""
+    """Step 6: soft-deleted resources of this environment block re-provisioning with the same names."""
     found: list[str] = []
     for kind, path, api_version in SOFT_DELETED_SOURCES:
         try:
@@ -218,6 +264,7 @@ def run(env: Mapping[str, str], arm: Any = None) -> bool:
             ("deployer", lambda: resolve_principal(env, arm)),
             ("resource providers", lambda: register_providers(arm, subscription_id)),
             ("models", lambda: check_model_availability(arm, subscription_id, location, requests)),
+            ("public IP policy", lambda: check_public_ip_policy(arm, subscription_id)),
             (
                 "soft-deleted resources",
                 lambda: warn_soft_deleted(arm, subscription_id, env["AZURE_ENV_NAME"], location),

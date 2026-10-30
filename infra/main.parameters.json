@@ -94,6 +94,9 @@
     },
     "partnersExists": {
       "value": "${SERVICE_PARTNERS_RESOURCE_EXISTS=false}"
+    },
+    "dataSeedExists": {
+      "value": "${SERVICE_DATA_SEED_RESOURCE_EXISTS=false}"
     }
   }
 }

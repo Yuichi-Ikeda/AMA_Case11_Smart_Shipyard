@@ -34,6 +34,9 @@ param appSettings object
 @description('App Service authentication (Easy Auth) for the app; null leaves it disabled.')
 param easyAuth { clientId: string, audience: string, allowedApplications: string[], excludedPaths: string[] }?
 
+@description('Delegated subnet for virtual network integration (outbound traffic to the private endpoints, 08 §3.10).')
+param virtualNetworkSubnetId string
+
 resource storage 'Microsoft.Storage/storageAccounts@2025-01-01' existing = {
   name: storageAccountName
 }
@@ -66,6 +69,8 @@ resource site 'Microsoft.Web/sites@2024-04-01' = {
   properties: {
     serverFarmId: plan.id
     httpsOnly: true
+    // Flex Consumption routes all outbound traffic through the subnet: host storage, Cosmos DB and SQL are private.
+    virtualNetworkSubnetId: virtualNetworkSubnetId
     siteConfig: {
       minTlsVersion: '1.2'
     }

@@ -23,6 +23,7 @@ var identityRoles = [
   'yard-tools'
   'commit-api'
   'apim'
+  'seed-tower'
 ]
 
 resource identities 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = [
@@ -94,5 +95,11 @@ output identities { *: identityInfo } = {
     name: identities[9].name
     clientId: identities[9].properties.clientId
     principalId: identities[9].properties.principalId
+  }
+  'seed-tower': {
+    id: identities[10].id
+    name: identities[10].name
+    clientId: identities[10].properties.clientId
+    principalId: identities[10].properties.principalId
   }
 }

@@ -13,95 +13,10 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.infra.support import INFRA_DIR, REPO_ROOT, FakeCredential, FakeToken, make_jwt
+from tests.infra.support import INFRA_DIR, FakeCredential, FakeToken, make_jwt
 
 # ---------------------------------------------------------------------------------------------------------------------
-# SQL ledger helpers
-# ---------------------------------------------------------------------------------------------------------------------
-
-
-def test_sql_sid_literal_is_the_little_endian_client_id(hooklib: ModuleType) -> None:
-    """Covers: DATA-01, SEC-02 (VAL-C01)."""
-    assert hooklib.sql_sid_literal("01234567-89ab-cdef-0123-456789abcdef") == "0x67452301AB89EFCD0123456789ABCDEF"
-    client_id = uuid.uuid4()
-    literal = hooklib.sql_sid_literal(str(client_id).upper())
-    assert re.fullmatch(r"0x[0-9A-F]{32}", literal)
-    assert bytes.fromhex(literal[2:]) == client_id.bytes_le
-    with pytest.raises(ValueError):
-        hooklib.sql_sid_literal("not-a-guid")
-
-
-def test_firewall_rule_name_accepts_ipv4_only(hooklib: ModuleType) -> None:
-    """Covers: DATA-01, DEP-04 (VAL-C06)."""
-    assert hooklib.firewall_rule_name("1.2.3.4") == "azd-hook-1-2-3-4"
-    assert hooklib.firewall_rule_name(" 203.0.113.70\n") == "azd-hook-203-0-113-70"
-    for value in ("2001:db8::1", "example.com", "", "1.2.3"):
-        with pytest.raises(hooklib.HookError):
-            hooklib.firewall_rule_name(value)
-
-
-def test_split_sql_batches_splits_on_go_lines_only(hooklib: ModuleType) -> None:
-    """Covers: DATA-01, DEP-04 (VAL-C06)."""
-    script = "\n".join(
-        [
-            "-- header comment",
-            "GO",
-            "SELECT 'GO' AS word;",
-            "  go  ",
-            "GOTO done;",
-            "done: SELECT 1;",
-            "Go -- trailing comment",
-            "-- only a comment",
-            "GO",
-            "SELECT 2;",
-        ]
-    )
-    assert hooklib.split_sql_batches(script) == ["SELECT 'GO' AS word;", "GOTO done;\ndone: SELECT 1;", "SELECT 2;"]
-    assert hooklib.split_sql_batches("") == []
-
-
-def _sql_statement_lines(text: str) -> list[str]:
-    lines = []
-    for line in text.splitlines():
-        stripped = " ".join(line.split())
-        if stripped and not stripped.startswith("--") and stripped.upper() != "GO":
-            lines.append(stripped)
-    return lines
-
-
-def test_ledger_ddl_is_the_data_model_ddl(hooklib: ModuleType) -> None:
-    """Covers: DATA-03, DATA-01, DEP-04 (VAL-C08, VAL-C06)."""
-    spec = (REPO_ROOT / "Specification" / "05-data-model-and-mock-data.md").read_text(encoding="utf-8")
-    section = spec[spec.index("## 3. Ledger") : spec.index("## 4. Knowledge index")]
-    spec_ddl = re.search(r"```sql\n(?P<ddl>.*?)```", section, re.DOTALL).group("ddl")
-    script = hooklib.LEDGER_SQL_FILE.read_text(encoding="utf-8")
-    assert _sql_statement_lines(script) == _sql_statement_lines(spec_ddl)
-    batches = hooklib.split_sql_batches(script)
-    assert len(batches) == 2
-    assert "IF SCHEMA_ID(N'ledger') IS NULL EXEC(N'CREATE SCHEMA ledger');" in batches[0]
-    assert "CREATE TABLE" not in batches[0]
-    assert "IF OBJECT_ID(N'ledger.ScheduleLedger', N'U') IS NULL" in batches[1]
-    assert "LEDGER = ON (APPEND_ONLY = ON)" in batches[1]
-
-
-def test_commit_api_user_sql_is_parameterised_and_least_privilege(hooklib: ModuleType) -> None:
-    """Covers: SEC-02, DATA-03 (VAL-S01)."""
-    sql = hooklib.COMMIT_API_USER_SQL
-    assert sql.count("?") == 2
-    assert "QUOTENAME(@name)" in sql
-    assert "TYPE = E" in sql
-    grants = re.findall(r"GRANT ([A-Z, ]+) ON (\S+) TO", sql)
-    assert grants == [("SELECT, INSERT", "ledger.ScheduleLedger")]
-    assert not re.search(r"\b(UPDATE|DELETE|ALTER|CONTROL|db_owner)\b", sql.replace("DROP USER", ""))
-    assert "ledger_type_desc" in hooklib.LEDGER_STATUS_SQL
-    assert hooklib.validate_identity_name("id-commit-api-abc123") == "id-commit-api-abc123"
-    for name in ("", "id", "x]; DROP TABLE t; --", "id commit", "-leading-dash"):
-        with pytest.raises(hooklib.HookError):
-            hooklib.validate_identity_name(name)
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# Enclave storage and AI Search
+# Enclave documents and AI Search
 # ---------------------------------------------------------------------------------------------------------------------
 
 
@@ -360,23 +275,20 @@ def test_retry_backs_off_on_retryable_errors_until_the_deadline(hooklib: ModuleT
     assert sleeps == []
 
 
-def test_error_classification_for_rbac_and_sql_firewall(hooklib: ModuleType) -> None:
+def test_error_classification_for_rbac(hooklib: ModuleType) -> None:
     """Covers: DATA-01, DEP-04 (VAL-C01)."""
 
     class AzureCoreError(Exception):
         status_code = 403
 
-    firewall = RuntimeError(
-        "[42000] Cannot open server 'sql-x' requested by the login. Client with IP address '198.51.100.23' "
-        "is not allowed to access the server. (40615)"
-    )
+    class ResponseError(Exception):
+        response = httpx.Response(403)
+
     assert hooklib.is_retryable(AzureCoreError("Forbidden"))
-    assert hooklib.is_retryable(firewall)
-    assert hooklib.blocked_client_ip(firewall) == "198.51.100.23"
-    assert hooklib.is_retryable(RuntimeError("Database 'shipyard-ledger' is not currently available. (40613)"))
-    assert not hooklib.is_retryable(RuntimeError("Login failed for user '<token-identified principal>'. (18456)"))
+    assert hooklib.is_retryable(ResponseError("Forbidden"))
+    assert hooklib.is_retryable(hooklib.HttpStatusError("GET", "u", 403, "AuthorizationFailed"))
     assert not hooklib.is_retryable(hooklib.HttpStatusError("GET", "u", 404, "NotFound"))
-    assert hooklib.blocked_client_ip(RuntimeError("timeout")) is None
+    assert not hooklib.is_retryable(RuntimeError("Database 'shipyard-ledger' is not currently available. (40613)"))
     assert hooklib.short_error(RuntimeError("a\n  b " + "x" * 300), 20) == "a b " + "x" * 13 + "..."
 
 
@@ -520,6 +432,54 @@ def test_existing_mode_checklist_and_deployer_roles(hooklib: ModuleType) -> None
     assert user_roles[-1] == "app roles Planner and SafetyOfficer on shipyard-ui and shipyard-api"
     assert len(hooklib.deployer_roles("ServicePrincipal", "create")) == len(user_roles) - 1
     assert len(hooklib.deployer_roles("User", "existing")) == len(user_roles) - 1
+
+
+def test_public_ip_tag_rules_are_recognised(hooklib: ModuleType) -> None:
+    """Covers: SEC-10 (VAL-C01)."""
+    ip_type = {"field": "type", "equals": "Microsoft.Network/publicIPAddresses"}
+    append = {
+        "if": {"allOf": [ip_type]},
+        "then": {
+            "effect": "append",
+            "details": [
+                {"field": "Microsoft.Network/publicIPAddresses/ipTags[*]", "value": {"ipTagType": "A", "tag": "/B"}}
+            ],
+        },
+    }
+    modify = {
+        "if": ip_type,
+        "then": {
+            "effect": "modify",
+            "details": {
+                "operations": [
+                    {
+                        "operation": "addOrReplace",
+                        "field": "Microsoft.Network/publicIPAddresses/ipTags",
+                        "value": [{"ipTagType": "A", "tag": "/B"}, {"ipTagType": "C", "tag": "/D"}],
+                    }
+                ]
+            },
+        },
+    }
+    other_type = {**append, "if": {"field": "type", "equals": "Microsoft.Storage/storageAccounts"}}
+    other_field = {"if": ip_type, "then": {"effect": "append", "details": [{"field": "tags.owner", "value": "x"}]}}
+
+    assert hooklib.public_ip_tag_change(append) == "A=/B"
+    assert hooklib.public_ip_tag_change(modify) == "A=/B, C=/D"
+    assert hooklib.public_ip_tag_change(other_type) is None
+    assert hooklib.public_ip_tag_change(other_field) is None
+    assert hooklib.public_ip_tag_change({}) is None
+    assert hooklib.feature_path("sub-1") == (
+        "/subscriptions/sub-1/providers/Microsoft.Features/providers/Microsoft.Network/features/"
+        "AllowBringYourOwnPublicIpAddress"
+    )
+
+    definition = {"id": "/x/policyDefinitions/tag", "properties": {"displayName": "Tag IPs", "policyRule": append}}
+    direct = {"name": "a", "properties": {"policyDefinitionId": "/X/policyDefinitions/TAG"}}
+    assert hooklib.public_ip_tag_policies([direct], [definition], lambda _: {}) == [
+        hooklib.PublicIpTagPolicy("a", "Tag IPs", "A=/B")
+    ]
+    assert hooklib.public_ip_tag_policies([direct], [], lambda _: {}) == [], "no custom tag policy, no lookups"
 
 
 def test_graph_application_urls_are_safe(hooklib: ModuleType) -> None:

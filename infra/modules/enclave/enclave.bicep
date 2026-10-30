@@ -1,6 +1,7 @@
-// Enclave resource group composition (08 §3.8): identity, storage, Foundry, Container Apps environment
-// and the design-change agent (A2A server, ADR-04). The enclave has no network path or role from the
-// tower except the A2A endpoint guarded by Easy Auth in code (SEC-05).
+// Enclave resource group composition (08 §3.8): identities, network, storage, Foundry, Container Apps environment,
+// the design-change agent (A2A server, ADR-04) and the enclave seeding job. The enclave has no network path or role
+// from the tower except the A2A endpoint guarded by Easy Auth in code (SEC-05); its virtual network is not peered
+// with the tower network, and its storage is reachable only through its private endpoint (SEC-10).
 import { envVar, identityInfo, roles } from '../shared/types.bicep'
 
 @description('Azure region.')
@@ -56,14 +57,8 @@ param enclaveModelCapacity int
 @description('Deployment SKU.')
 param modelSkuName string
 
-@description('Object ID of the deployer (seeding of the enclave storage, R17).')
-param principalId string
-
-@description('Principal type of the deployer.')
-@allowed(['User', 'ServicePrincipal'])
-param principalType string
-
 var appName = 'ca-design-agent-${resourceToken}'
+var blobDnsZoneName = 'privatelink.blob.${environment().suffixes.storage}'
 
 resource designAgentIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = {
   name: 'id-design-agent-${resourceToken}'
@@ -78,6 +73,36 @@ var designAgent identityInfo = {
   principalId: designAgentIdentity.properties.principalId
 }
 
+resource seedIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = {
+  name: 'id-seed-enclave-${resourceToken}'
+  location: location
+  tags: tags
+}
+
+var seed identityInfo = {
+  id: seedIdentity.id
+  name: seedIdentity.name
+  clientId: seedIdentity.properties.clientId
+  principalId: seedIdentity.properties.principalId
+}
+
+module network '../shared/virtual-network.bicep' = {
+  name: 'enclave-network'
+  params: {
+    location: location
+    tags: tags
+    name: 'vnet-enclave-${resourceToken}'
+    addressPrefix: '10.20.0.0/16'
+    subnets: [
+      { name: 'snet-apps', addressPrefix: '10.20.0.0/23', delegation: 'Microsoft.App/environments' }
+      { name: 'snet-private-endpoints', addressPrefix: '10.20.2.0/26' }
+    ]
+    privateDnsZoneNames: [
+      blobDnsZoneName
+    ]
+  }
+}
+
 module storage 'storage.bicep' = {
   name: 'enclave-storage'
   params: {
@@ -85,8 +110,9 @@ module storage 'storage.bicep' = {
     resourceToken: resourceToken
     tags: tags
     designAgentPrincipalId: designAgent.principalId
-    principalId: principalId
-    principalType: principalType
+    seedPrincipalId: seed.principalId
+    privateEndpointSubnetId: network.outputs.subnetIds['snet-private-endpoints']
+    privateDnsZoneId: network.outputs.privateDnsZoneIds[blobDnsZoneName]
   }
 }
 
@@ -112,15 +138,26 @@ module containerEnv '../shared/container-env.bicep' = {
     name: 'cae-enclave-${resourceToken}'
     logAnalyticsWorkspaceName: logAnalyticsWorkspaceName
     logAnalyticsResourceGroupName: towerResourceGroupName
+    infrastructureSubnetId: network.outputs.subnetIds['snet-apps']
   }
 }
 
-// R01 (cross-RG): id-design-agent pulls images from the tower registry.
+// R01 (cross-RG): id-design-agent and id-seed-enclave pull images from the tower registry.
 module acrPull '../shared/role-assignment.bicep' = {
   name: 'acrpull-design-agent-${resourceToken}'
   scope: resourceGroup(towerResourceGroupName)
   params: {
     principalId: designAgent.principalId
+    roleDefinitionId: roles.acrPull
+    registryName: registryName
+  }
+}
+
+module seedAcrPull '../shared/role-assignment.bicep' = {
+  name: 'acrpull-seed-enclave-${resourceToken}'
+  scope: resourceGroup(towerResourceGroupName)
+  params: {
+    principalId: seed.principalId
     roleDefinitionId: roles.acrPull
     registryName: registryName
   }
@@ -166,7 +203,33 @@ module app '../shared/container-app.bicep' = {
   ]
 }
 
+// The image is the tower data-seed image; the postdeploy hook sets it, and the enclave documents, per execution.
+var seedJobEnv envVar[] = [
+  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
+  { name: 'AZURE_TENANT_ID', value: tenant().tenantId }
+  { name: 'AZURE_CLIENT_ID', value: seed.clientId }
+  { name: 'SEED_TARGET', value: 'enclave' }
+  { name: 'ENCLAVE_BLOB_ENDPOINT', value: storage.outputs.blobEndpoint }
+]
+
+module seedJob '../shared/container-job.bicep' = {
+  name: 'seed-enclave-job'
+  params: {
+    location: location
+    tags: tags
+    name: 'caj-seed-enclave-${resourceToken}'
+    environmentId: containerEnv.outputs.id
+    registryServer: registryServer
+    identity: seed
+    env: seedJobEnv
+  }
+  dependsOn: [
+    seedAcrPull
+  ]
+}
+
 output designAgentUrl string = 'https://${app.outputs.fqdn}/'
 output blobEndpoint string = storage.outputs.blobEndpoint
 output storageName string = storage.outputs.name
 output designAgentPrincipalId string = designAgent.principalId
+output seedJobName string = seedJob.outputs.name

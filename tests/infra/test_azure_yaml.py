@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from tests.infra.support import (
+    HOOKS_DIR,
     MAIN_BICEP,
     PARAMETERS_JSON,
     REPO_ROOT,
@@ -42,17 +43,28 @@ def _dockerfile(service: dict[str, Any]) -> Path:
     return (REPO_ROOT / service["project"] / service["docker"]["path"]).resolve()
 
 
-def _container_app_modules() -> dict[str, str]:
-    """azd service name -> body of the Bicep module that deploys it with ``container-app.bicep``."""
+def _service_modules(module_file: str) -> dict[str, str]:
+    """azd service name -> body of the Bicep module that deploys it with ``module_file`` (with a ``serviceName``)."""
     modules: dict[str, str] = {}
     for path in bicep_files():
         text = path.read_text(encoding="utf-8")
-        for match in re.finditer(r"^module \w+ '[^']*container-app\.bicep' = ", text, re.MULTILINE):
+        for match in re.finditer(rf"^module \w+ '[^']*{re.escape(module_file)}' = ", text, re.MULTILINE):
             block = bicep_block(text, match.group())
             service = re.search(r"serviceName: '([\w-]+)'", block)
-            assert service, f"{path.name}: container app module without serviceName"
-            modules[service.group(1)] = block
+            if service:
+                modules[service.group(1)] = block
+            else:
+                assert module_file == "container-job.bicep", f"{path.name}: container app module without serviceName"
     return modules
+
+
+def _container_app_modules() -> dict[str, str]:
+    return _service_modules("container-app.bicep")
+
+
+def _container_job_modules() -> dict[str, str]:
+    """Container Apps jobs that azd deploys (``host: containerapp`` with a ``Microsoft.App/jobs`` resource)."""
+    return _service_modules("container-job.bicep")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -177,6 +189,7 @@ def test_azure_yaml_is_the_specified_project() -> None:
         "solver",
         "design-agent",
         "partners",
+        "data-seed",
         "yard-tools",
         "commit-api",
     ]
@@ -219,6 +232,18 @@ def test_global_hooks_are_python_scripts_with_pinned_requirements() -> None:
         assert script.suffix == ".py" and script.is_file()
         assert (script.parent / "requirements.txt").is_file()
 
+    # Service hooks resolve `run` from the service project; azd keeps them inside the project root.
+    service_hooks = {
+        (name, event): (REPO_ROOT / service["project"] / hook["run"]).resolve()
+        for name, service in project["services"].items()
+        for event, hook in (service.get("hooks") or {}).items()
+        if "run" in hook
+    }
+    assert service_hooks == {("data-seed", "postdeploy"): HOOKS_DIR / "postdeploy.py"}
+    for script in service_hooks.values():
+        assert script.is_file() and REPO_ROOT in script.parents
+        assert (script.parent / "requirements.txt").is_file(), "azd installs it into infra/hooks/hooks_env"
+
 
 def test_azd_finds_every_service_resource() -> None:
     """Covers: DEP-01, DEP-04 (VAL-C01, VAL-C06)."""
@@ -226,14 +251,15 @@ def test_azd_finds_every_service_resource() -> None:
     bicep = "\n".join(path.read_text(encoding="utf-8") for path in bicep_files())
     bindings = json.loads(PARAMETERS_JSON.read_text(encoding="utf-8"))["parameters"]
     outputs = set(re.findall(r"^output (\w+) ", main, re.MULTILINE))
-    modules = _container_app_modules()
+    modules = _container_app_modules() | _container_job_modules()
 
-    for shared_module in ("shared/container-app.bicep", "tower/function-app.bicep"):
+    for shared_module in ("shared/container-app.bicep", "shared/container-job.bicep", "tower/function-app.bicep"):
         text = (MAIN_BICEP.parent / "modules" / shared_module).read_text(encoding="utf-8")
         assert "'azd-service-name': serviceName" in text
     for name in _project()["services"]:
         assert f"serviceName: '{name}'" in bicep, name
 
+    assert set(_container_app_modules()).isdisjoint(_container_job_modules())
     assert set(modules) == set(_services("containerapp"))
     for name in modules:
         variable = f"SERVICE_{name.upper().replace('-', '_')}_RESOURCE_EXISTS"
@@ -252,9 +278,15 @@ def test_azd_finds_every_service_resource() -> None:
 def test_container_apps_listen_on_the_dockerfile_ports_with_the_specified_ingress() -> None:
     """Covers: DEP-01, SEC-09 (VAL-C01, VAL-C02)."""
     modules = _container_app_modules()
+    jobs = _container_job_modules()
+    assert set(jobs) == {"data-seed"}
 
     for name, service in _services("containerapp").items():
         dockerfile = _dockerfile(service).read_text(encoding="utf-8")
+        if name in jobs:
+            # A job has no ingress; it runs to completion.
+            assert "targetPort" not in jobs[name] and "EXPOSE" not in dockerfile, name
+            continue
         target_port = re.search(r"targetPort: (\d+)", modules[name])
         external = re.search(r"externalIngress: (true|false)\b", modules[name])
         assert target_port and int(target_port.group(1)) == SERVICE_PORTS[name]

@@ -1,6 +1,6 @@
 # 08 — Infrastructure (Bicep and azd)
 
-This document defines every Azure resource, identity, role assignment, setting and output that the Bicep templates create, plus the `azure.yaml` services and hooks. It implements [ADR-02, ADR-05, ADR-08, ADR-09, ADR-10 and ADR-12](04-architecture-decisions.md) and the topology in [03 §7](03-architecture.md#7-deployment-topology). Service settings map to the variables in [06 §9](06-interfaces.md#9-configuration).
+This document defines every Azure resource, identity, role assignment, setting and output that the Bicep templates create, plus the `azure.yaml` services and hooks. It implements [ADR-02, ADR-05, ADR-08, ADR-09, ADR-10, ADR-12 and ADR-16](04-architecture-decisions.md) and the topology in [03 §7](03-architecture.md#7-deployment-topology). Service settings map to the variables in [06 §9](06-interfaces.md#9-configuration).
 
 Tool versions used to verify the templates: Bicep CLI **0.48.1**, azd **1.37.1** (minimum supported **1.25.0**, see §10.1).
 
@@ -16,24 +16,28 @@ Tool versions used to verify the templates: Bicep CLI **0.48.1**, azd **1.37.1**
 | `infra/modules/identity/entra-apps.bicep` | The five Entra applications, service principals, app-role assignments, federated credential (§5) |
 | `infra/modules/tower/monitoring.bicep` | Log Analytics workspace and Application Insights |
 | `infra/modules/tower/registry.bicep` | Container registry + `AcrPull`/`AcrPush` assignments |
-| `infra/modules/tower/keyvault.bicep` | Key Vault (RBAC mode) |
-| `infra/modules/tower/cosmos.bicep` | Cosmos DB account, database, containers, data-plane role assignments |
-| `infra/modules/tower/sql.bicep` | Logical server (Entra-only), ledger database, firewall rule |
+| `infra/modules/tower/keyvault.bicep` | Key Vault (RBAC mode), private endpoint |
+| `infra/modules/tower/cosmos.bicep` | Cosmos DB account, database, containers, data-plane role assignments, private endpoint |
+| `infra/modules/tower/sql.bicep` | Logical server (Entra-only, administrator `id-seed-tower`), ledger database, private endpoint |
 | `infra/modules/tower/search.bicep` | AI Search service and role assignments |
 | `infra/modules/tower/foundry.bicep` | Tower Foundry resource (AI Services), project, guardrail policy, model deployments, search connection |
 | `infra/modules/tower/apim.bicep` | API Management, partner APIs/products/subscriptions, policies, logger, Key Vault secrets |
 | `infra/modules/tower/policies/partner-inbound.xml` | Policy template of the `send-message` operation (allowlist, rate limit, backend auth, outbound size check) |
 | `infra/modules/tower/policies/partner-agent-card.xml` | Policy template of the `get-agent-card` operation (backend auth, URL rewrite) |
-| `infra/modules/tower/function-storage.bicep` | Storage account for the Functions hosts and deployment packages |
+| `infra/modules/tower/function-storage.bicep` | Storage account for the Functions hosts and deployment packages, private endpoints (`blob`, `queue`, `table`) |
 | `infra/modules/tower/function-app.bicep` | One Flex Consumption plan + function app (used twice) |
-| `infra/modules/shared/container-env.bicep` | Container Apps managed environment (used for all three RGs) |
+| `infra/modules/shared/container-env.bicep` | Container Apps managed environment (used for all three RGs; tower and enclave in their virtual networks) |
 | `infra/modules/shared/container-app.bicep` | Container app with the azd image-upsert pattern (§3.5) |
+| `infra/modules/shared/container-job.bicep` | Manually triggered Container Apps job with the azd image-upsert pattern (§3.11) |
+| `infra/modules/shared/virtual-network.bicep` | Virtual network, subnets, private DNS zones and their links (§3.10) |
+| `infra/modules/shared/private-endpoint.bicep` | Private endpoint with its private DNS zone group (§3.10) |
 | `infra/modules/shared/role-assignment.bicep` | Generic RG-scoped role assignment helper (cross-RG assignments) |
-| `infra/modules/enclave/storage.bicep` | Enclave storage account, blob containers, role assignments |
+| `infra/modules/enclave/storage.bicep` | Enclave storage account, blob containers, role assignments, private endpoint |
 | `infra/modules/enclave/foundry.bicep` | Enclave Foundry resource, project, guardrail policy, `small` deployment |
-| `infra/modules/enclave/enclave.bicep` | Enclave RG composition: storage, Foundry, environment, `design-agent` app |
+| `infra/modules/enclave/enclave.bicep` | Enclave RG composition: network, storage, Foundry, environment, `design-agent` app, enclave seeding job |
 | `infra/modules/partners/partners.bicep` | Partner RG composition: environment, `partners` app, Easy Auth `authConfigs` |
-| `infra/hooks/preprovision.py`, `postprovision.py`, `postdown.py`, `requirements.txt` | azd hooks (§10.2) |
+| `infra/hooks/preprovision.py`, `postprovision.py`, `postdeploy.py`, `postdown.py`, `requirements.txt` | azd hooks (§10.2) |
+| `src/data_seed/Dockerfile`, `requirements.txt` | Image of the data seeding jobs, package `shipyard_seed` (§3.11) |
 | `data/sql/001_ledger.sql` | Ledger DDL ([05 §3](05-data-model-and-mock-data.md#3-ledger-azure-sql)) |
 
 Module boundaries may be adjusted during implementation as long as the resources, names, settings and outputs in this document are unchanged.
@@ -83,7 +87,7 @@ Modules that create Graph resources start with `extension microsoftGraphV1`. `bi
 | `enclaveModelCapacity` | int | `10` | `${ENCLAVE_MODEL_CAPACITY=10}` | Enclave `small` deployment (same model as tower `small`) |
 | `modelSkuName` | string | `GlobalStandard` | `${MODEL_SKU_NAME=GlobalStandard}` | Deployment SKU of all three deployments |
 | `apimPublisherEmail` | string | `noreply@example.com` | `${APIM_PUBLISHER_EMAIL=noreply@example.com}` | Required by APIM |
-| `uiExists`, `orchestratorExists`, `solverExists`, `designAgentExists`, `partnersExists` | bool | `false` | `${SERVICE_UI_RESOURCE_EXISTS=false}`, `${SERVICE_ORCHESTRATOR_RESOURCE_EXISTS=false}`, `${SERVICE_SOLVER_RESOURCE_EXISTS=false}`, `${SERVICE_DESIGN_AGENT_RESOURCE_EXISTS=false}`, `${SERVICE_PARTNERS_RESOURCE_EXISTS=false}` | Image upsert (§3.5) |
+| `uiExists`, `orchestratorExists`, `solverExists`, `designAgentExists`, `partnersExists`, `dataSeedExists` | bool | `false` | `${SERVICE_UI_RESOURCE_EXISTS=false}`, `${SERVICE_ORCHESTRATOR_RESOURCE_EXISTS=false}`, `${SERVICE_SOLVER_RESOURCE_EXISTS=false}`, `${SERVICE_DESIGN_AGENT_RESOURCE_EXISTS=false}`, `${SERVICE_PARTNERS_RESOURCE_EXISTS=false}`, `${SERVICE_DATA_SEED_RESOURCE_EXISTS=false}` | Image upsert (§3.5, §3.11) |
 
 Capacities are in thousands of tokens per minute. Every default can be changed with `azd env set <VARIABLE> <value>` before `azd provision`.
 
@@ -94,8 +98,8 @@ Capacities are in thousands of tokens per minute. Every default can be changed w
 | Resource | Name | Resource group |
 |---|---|---|
 | Resource groups | `rg-<env>-tower`, `rg-<env>-enclave`, `rg-<env>-partners` | — |
-| User-assigned identities | `id-<role>-<token>`: `ui`, `orchestrator`, `agent-risk`, `agent-negotiation`, `agent-safety`, `agent-schedule`, `solver`, `yard-tools`, `commit-api`, `apim` | tower |
-| | `id-design-agent-<token>` | enclave |
+| User-assigned identities | `id-<role>-<token>`: `ui`, `orchestrator`, `agent-risk`, `agent-negotiation`, `agent-safety`, `agent-schedule`, `solver`, `yard-tools`, `commit-api`, `apim`, `seed-tower` | tower |
+| | `id-design-agent-<token>`, `id-seed-enclave-<token>` | enclave |
 | | `id-partners-<token>` | partners |
 | Log Analytics / Application Insights | `log-<token>` / `appi-<token>` | tower |
 | Container registry | `cr<token>` | tower |
@@ -112,16 +116,20 @@ Capacities are in thousands of tokens per minute. Every default can be changed w
 | | `ca-design-agent-<token>` | enclave |
 | | `ca-partners-<token>` | partners |
 | Enclave storage | `stenc<token>` | enclave |
+| Virtual networks | `vnet-tower-<token>`, `vnet-enclave-<token>` (§3.10) | tower / enclave |
+| Private endpoints | `pe-<resource name>-<sub-resource>`, for example `pe-sql-<token>-sqlserver` | tower / enclave |
+| Container Apps jobs | `caj-seed-tower-<token>` | tower |
+| | `caj-seed-enclave-<token>` | enclave |
 | Entra applications (`uniqueName`) | `shipyard-api-<token>`, `shipyard-ui-<token>`, `shipyard-enclave-<token>`, `shipyard-tools-<token>`, `shipyard-partners-<token>` | tenant |
 
-Container app names are ≤ 32 characters (`ca-design-agent-` + 13 = 29).
+Container app and job names are ≤ 32 characters (`ca-design-agent-` + 13 = 29, `caj-seed-enclave-` + 13 = 30).
 
-No resource name contains a word that Azure reserves for resource names ([reserved resource name errors](https://learn.microsoft.com/azure/azure-resource-manager/templates/error-reserved-resource-name)): `MICROSOFT` or `WINDOWS` anywhere, `LOGIN` at the start, or a whole name such as `AZURE` or `OFFICE`. The azd preflight check `reserved_resource_names` applies these rules to the last name segment of every resource that `bicep snapshot` predicts, and warns that the deployment will fail.
+No resource name contains a word that Azure reserves for resource names ([reserved resource name errors](https://learn.microsoft.com/azure/azure-resource-manager/templates/error-reserved-resource-name)): `MICROSOFT` or `WINDOWS` anywhere, `LOGIN` at the start, or a whole name such as `AZURE` or `OFFICE`. The azd preflight check `reserved_resource_names` applies these rules to the last name segment of every resource that `bicep snapshot` predicts, and warns that the deployment will fail. Private DNS zone names such as `privatelink.database.windows.net` are mandated by Private Link; ARM accepts them, and azd ≥ 1.24.2 skips `Microsoft.Network/privateDnsZones` and its child types in the check. Virtual network links are named after the network, so they do not repeat the zone name.
 
 ### 2.3 Tags
 
 - Every resource group and resource: `azd-env-name: <environmentName>` and `solution: smart-shipyard-case11`.
-- Deployable services: `azd-service-name: <service>` on `ca-ui` (`ui`), `ca-orchestrator` (`orchestrator`), `ca-solver` (`solver`), `ca-design-agent` (`design-agent`), `ca-partners` (`partners`), `func-tools` (`yard-tools`), `func-commit` (`commit-api`). Each tag value is unique in its resource group.
+- Deployable services: `azd-service-name: <service>` on `ca-ui` (`ui`), `ca-orchestrator` (`orchestrator`), `ca-solver` (`solver`), `ca-design-agent` (`design-agent`), `ca-partners` (`partners`), `caj-seed-tower` (`data-seed`), `func-tools` (`yard-tools`), `func-commit` (`commit-api`). Each tag value is unique in its resource group. The enclave seeding job has no service tag: azd deploys no image to it (§3.11).
 - Entra applications: `tags: ['azd-env-name:<env>', 'solution:smart-shipyard-case11']`.
 
 ## 3. Resources
@@ -146,6 +154,8 @@ One user-assigned identity per agent and service (SEC-02, [09 §2](09-security-a
 | `id-apim` | `apim` | Backend token for the partner app |
 | `id-design-agent` | `ca-design-agent` | ACR pull; enclave storage; enclave model |
 | `id-partners` | `ca-partners` | ACR pull |
+| `id-seed-tower` | `caj-seed-tower` (tower RG) | ACR pull; Cosmos DB write (seeding); Microsoft Entra administrator of the SQL server (ledger schema and the database user of `id-commit-api`) |
+| `id-seed-enclave` | `caj-seed-enclave` (enclave RG) | ACR pull; enclave storage write (seeding) |
 
 ### 3.2 Monitoring, registry and Key Vault (tower)
 
@@ -154,14 +164,14 @@ One user-assigned identity per agent and service (SEC-02, [09 §2](09-security-a
 | Log Analytics | `Microsoft.OperationalInsights/workspaces@2025-02-01` | `sku: PerGB2018`, `retentionInDays: 30` |
 | Application Insights | `Microsoft.Insights/components@2020-02-02` | `kind: web`, `Application_Type: web`, `WorkspaceResourceId: <log>`. Local authentication stays enabled: the connection string is an identifier, not a credential (09 §6). |
 | Container registry | `Microsoft.ContainerRegistry/registries@2025-04-01` | `sku: Basic`, `adminUserEnabled: false`, `anonymousPullEnabled: false` |
-| Key Vault | `Microsoft.KeyVault/vaults@2024-11-01` | `sku: standard`, `enableRbacAuthorization: true`, `enableSoftDelete: true`, `softDeleteRetentionInDays: 7`, purge protection not set (so `azd down --purge` can purge it) |
+| Key Vault | `Microsoft.KeyVault/vaults@2024-11-01` | `sku: standard`, `enableRbacAuthorization: true`, `enableSoftDelete: true`, `softDeleteRetentionInDays: 7`, purge protection not set (so `azd down --purge` can purge it), `publicNetworkAccess: Disabled`, private endpoint `vault` (§3.10). APIM writes the partner keys through ARM (control plane), which the network rules do not affect. |
 
 ### 3.3 Data services (tower)
 
 **Cosmos DB** (`Microsoft.DocumentDB/databaseAccounts@2025-04-15`):
 
 - `kind: GlobalDocumentDB`, `capabilities: [{ name: 'EnableServerless' }]`, one location (`isZoneRedundant: false`), `consistencyPolicy: Session`.
-- `disableLocalAuth: true`, `disableKeyBasedMetadataWriteAccess: true`, `minimalTlsVersion: Tls12`, `publicNetworkAccess: Enabled`.
+- `disableLocalAuth: true`, `disableKeyBasedMetadataWriteAccess: true`, `minimalTlsVersion: Tls12`, `publicNetworkAccess: Disabled`; private endpoint `Sql` (§3.10).
 - SQL database `shipyard`; containers created by Bicep from one array that must equal `store.CONTAINERS` (VAL-U11 parses it). Write it exactly in this form in `cosmos.bicep`:
 
 ```bicep
@@ -187,9 +197,9 @@ Each container: `partitionKey: { paths: [pk], kind: 'Hash', version: 2 }`, defau
 
 **Azure SQL** (`Microsoft.Sql/servers@2023-08-01`, `servers/databases@2023-08-01`):
 
-- Server: `minimalTlsVersion: '1.2'`, `publicNetworkAccess: Enabled`, `administrators: { administratorType: 'ActiveDirectory', azureADOnlyAuthentication: true, login: <deployer UPN or 'azd-deployer'>, sid: principalId, tenantId: tenant().tenantId, principalType: principalType }`. No SQL login exists (SEC-01).
-- Firewall rule `AllowAzureServices` (`0.0.0.0`–`0.0.0.0`) so the Flex function app can connect. The range, not the name, allows connections from Azure. The portal's name `AllowAllWindowsAzureIps` is not used because it contains the reserved word `WINDOWS` (§2.2). The deployer's client IP gets a temporary rule from the postprovision hook only (§10.2).
-- Database `shipyard-ledger`: `sku: { name: 'Basic', tier: 'Basic' }`, `maxSizeBytes: 2147483648`, `zoneRedundant: false`. The ledger table and database user are created by the hook ([05 §3](05-data-model-and-mock-data.md#3-ledger-azure-sql)).
+- Server: `minimalTlsVersion: '1.2'`, `publicNetworkAccess: Disabled`, `administrators: { administratorType: 'ActiveDirectory', azureADOnlyAuthentication: true, login: <id-seed-tower name>, sid: <id-seed-tower client ID>, tenantId: tenant().tenantId, principalType: 'Application' }`. Azure SQL identifies an application, here a managed identity, by its application (client) ID. No SQL login exists (SEC-01).
+- No firewall rule: the server has no public endpoint. The commit API and the tower seeding job connect through the private endpoint `sqlServer` (§3.10) with the unchanged host name `<server>.database.windows.net`, which the private DNS zone resolves to the endpoint.
+- Database `shipyard-ledger`: `sku: { name: 'Basic', tier: 'Basic' }`, `maxSizeBytes: 2147483648`, `zoneRedundant: false`. The ledger table and database user are created by the tower seeding job (§3.11, [05 §3](05-data-model-and-mock-data.md#3-ledger-azure-sql)).
 
 **AI Search** (`Microsoft.Search/searchServices@2025-05-01`): `sku: basic`, `replicaCount: 1`, `partitionCount: 1`, `disableLocalAuth: true` (no `authOptions`), `semanticSearch: free`, `publicNetworkAccess: enabled`. The index is created by the hook ([05 §4](05-data-model-and-mock-data.md#4-knowledge-index-azure-ai-search)).
 
@@ -237,6 +247,7 @@ Derived endpoints (outputs and settings):
 **Environments** (`Microsoft.App/managedEnvironments@2025-01-01`), one per resource group:
 
 - `workloadProfiles: [{ name: 'Consumption', workloadProfileType: 'Consumption' }]`, `zoneRedundant: false`.
+- Tower and enclave: `vnetConfiguration: { infrastructureSubnetId: <snet-apps of the zone's network>, internal: false }` (§3.10). The partner environment has no network.
 - `appLogsConfiguration: { destination: 'log-analytics', logAnalyticsConfiguration: { customerId: <log customerId>, sharedKey: <log primarySharedKey> } }`.
   - The enclave and partner modules reference the tower workspace as an `existing` resource with `scope: resourceGroup(<tower RG>)` and call `listKeys()` there. The key is never an output.
 
@@ -296,9 +307,9 @@ The `function-app.bicep` module is used twice: `func-tools` (yard-tools, C10) an
 
 | Resource | Type / API | Settings |
 |---|---|---|
-| Storage `st<token>` | `Microsoft.Storage/storageAccounts@2025-01-01` | `StorageV2`, `Standard_LRS`, `allowSharedKeyAccess: false`, `allowBlobPublicAccess: false`, `minimumTlsVersion: TLS1_2`, `defaultToOAuthAuthentication: true`; blob containers `deploy-yard-tools`, `deploy-commit-api` |
+| Storage `st<token>` | `Microsoft.Storage/storageAccounts@2025-01-01` | `StorageV2`, `Standard_LRS`, `allowSharedKeyAccess: false`, `allowBlobPublicAccess: false`, `minimumTlsVersion: TLS1_2`, `defaultToOAuthAuthentication: true`, `publicNetworkAccess: Disabled`, `networkAcls: { defaultAction: 'Deny', bypass: 'None' }`; blob containers `deploy-yard-tools`, `deploy-commit-api`; private endpoints `blob`, `queue`, `table` (§3.10) |
 | Plan | `Microsoft.Web/serverfarms@2024-04-01` | `sku: { name: 'FC1', tier: 'FlexConsumption' }`, `kind: 'functionapp'`, `properties: { reserved: true }` |
-| Site | `Microsoft.Web/sites@2024-04-01` | `kind: 'functionapp,linux'`, `httpsOnly: true`, user-assigned identity (`id-yard-tools` / `id-commit-api`), `siteConfig: { minTlsVersion: '1.2' }` |
+| Site | `Microsoft.Web/sites@2024-04-01` | `kind: 'functionapp,linux'`, `httpsOnly: true`, user-assigned identity (`id-yard-tools` / `id-commit-api`), `virtualNetworkSubnetId: <snet-functions>` (§3.10), `siteConfig: { minTlsVersion: '1.2' }` |
 
 `functionAppConfig`:
 
@@ -379,16 +390,76 @@ The commit API has **no** Easy Auth: it validates delegated tokens in code (06 �
 
 | Resource | Settings |
 |---|---|
-| Storage `stenc<token>` (`Microsoft.Storage/storageAccounts@2025-01-01`) | `StorageV2`, `Standard_LRS`, `allowSharedKeyAccess: false`, `allowBlobPublicAccess: false`, `minimumTlsVersion: TLS1_2`; blob containers `change-orders`, `design-extracts`, `reference`, `impact-summaries` |
+| Storage `stenc<token>` (`Microsoft.Storage/storageAccounts@2025-01-01`) | `StorageV2`, `Standard_LRS`, `allowSharedKeyAccess: false`, `allowBlobPublicAccess: false`, `minimumTlsVersion: TLS1_2`, `publicNetworkAccess: Disabled`, `networkAcls: { defaultAction: 'Deny', bypass: 'None' }`; blob containers `change-orders`, `design-extracts`, `reference`, `impact-summaries`; private endpoint `blob` in the enclave network (§3.10) |
+| Network `vnet-enclave-<token>` | §3.10 |
 | Foundry `ais-enclave-<token>` | §3.4 |
 | Environment `cae-enclave-<token>` and app `ca-design-agent-<token>` | §3.5 |
-| Identity `id-design-agent-<token>` | §3.1 |
+| Job `caj-seed-enclave-<token>` | §3.11 |
+| Identities `id-design-agent-<token>`, `id-seed-enclave-<token>` | §3.1 |
 
-Nothing outside the enclave RG has a role on the enclave storage or model except the deployer (seeding) (SEC-05).
+No identity outside the enclave RG has a role on the enclave storage or model, and the deployer has none either: the enclave seeding job uploads the documents (SEC-05). The enclave storage is reachable only from the enclave network, which is not connected to the tower network (SEC-10).
 
 ### 3.9 Partner resource group
 
 Environment `cae-partners-<token>`, app `ca-partners-<token>` with Easy Auth (§3.5), identity `id-partners-<token>`. The partner app has no Azure role besides `AcrPull` on the tower registry.
+
+### 3.10 Networking
+
+Cosmos DB, the SQL server, Key Vault and both storage accounts have **no public endpoint** (SEC-10, [ADR-16](04-architecture-decisions.md#adr-16)). Tenants often enforce this with Azure Policy (for example a *Modify* policy that sets `publicNetworkAccess` to `Disabled`), so the template disables public network access itself and reaches these services through private endpoints. The tower and the enclave each have their own virtual network; the networks are not peered.
+
+#### Virtual networks
+
+`Microsoft.Network/virtualNetworks@2024-05-01`, subnets declared inline with `privateEndpointNetworkPolicies: 'Disabled'`:
+
+| Network | Address space | Subnets (delegation) | Used by |
+|---|---|---|---|
+| `vnet-tower-<token>` | `10.10.0.0/16` | `snet-apps` `10.10.0.0/23` (`Microsoft.App/environments`), `snet-functions` `10.10.2.0/26` (`Microsoft.App/environments`), `snet-private-endpoints` `10.10.3.0/26` | `cae-tower` (ui, orchestrator, solver, tower seeding job); `func-tools` and `func-commit` (virtual network integration); the tower private endpoints |
+| `vnet-enclave-<token>` | `10.20.0.0/16` | `snet-apps` `10.20.0.0/23` (`Microsoft.App/environments`), `snet-private-endpoints` `10.20.2.0/26` | `cae-enclave` (design agent, enclave seeding job); the private endpoint of `stenc<token>` |
+
+- A Flex Consumption subnet is delegated to `Microsoft.App/environments`, is at least `/27` (`/26` for several apps) and can't be shared with a Container Apps environment or with private endpoints. The two function apps share `snet-functions`.
+- A Container Apps environment with workload profiles needs a delegated subnet of at least `/27`. `vnetConfiguration: { infrastructureSubnetId, internal: false }` keeps external ingress (ui, design agent) public; internal ingress (orchestrator, solver) stays reachable only inside the environment (SEC-09).
+- The `vnetConfiguration` of an environment can't be changed after creation. An environment that an earlier version created without a network must be deleted first (`azd down --purge --force`).
+- A Container Apps environment in a network creates a public IP for outbound traffic in its managed resource group (`ME_…`). When an Azure Policy adds IP tags to every public IP (for example `FirstPartyUsage=/Unprivileged`), creating that IP needs the subscription feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress`, whose registration needs approval; otherwise the environment fails with `SubscriptionNotRegisteredForFeature`. `preprovision.py` detects this case before provisioning (§10.2). Flex Consumption virtual network integration and private endpoints create no public IP.
+
+#### Private endpoints
+
+`Microsoft.Network/privateEndpoints@2024-05-01`, name `pe-<resource name>-<sub-resource>`, in `snet-private-endpoints` of the network, each with a `privateDnsZoneGroups` entry `default` that registers its address in the zone:
+
+| Resource | Sub-resource | Private DNS zone | Network |
+|---|---|---|---|
+| `cosmos-<token>` | `Sql` | `privatelink.documents.azure.com` | tower |
+| `sql-<token>` | `sqlServer` | `privatelink.database.windows.net` | tower |
+| `kv-<token>` | `vault` | `privatelink.vaultcore.azure.net` | tower |
+| `st<token>` | `blob`, `queue`, `table` | `privatelink.blob.core.windows.net`, `privatelink.queue.core.windows.net`, `privatelink.table.core.windows.net` | tower |
+| `stenc<token>` | `blob` | `privatelink.blob.core.windows.net` | enclave |
+
+#### Rules
+
+- `publicNetworkAccess: Disabled` on Cosmos DB, the SQL server, Key Vault, `st<token>` and `stenc<token>`. The storage accounts also set `networkAcls: { defaultAction: 'Deny', bypass: 'None' }`. No SQL firewall rule exists.
+- Private DNS zones (`Microsoft.Network/privateDnsZones@2024-06-01`, location `global`) live in the resource group of their network and are linked to it (`virtualNetworkLinks`, named after the network, `registrationEnabled: false`). The enclave has its own `privatelink.blob` zone. Zone names use `environment().suffixes` where a suffix exists.
+- Clients keep the public host names (`<account>.documents.azure.com`, `<server>.database.windows.net`, `<vault>.vault.azure.net`, `<account>.blob.core.windows.net`); inside a network they resolve to the private endpoint. No setting or code changes.
+- Flex Consumption routes all outbound traffic of the function apps through `snet-functions`: the host storage, Cosmos DB and SQL are reached privately. The deployment package is uploaded by the platform, so `azd deploy` (remote build) works with the private host storage.
+- Unchanged public endpoints: AI Search, the Foundry resources, Container Registry, API Management, Application Insights and the external container apps and function apps. All of them authenticate every caller (Entra ID, Easy Auth, APIM subscription keys).
+- Control-plane writes are unaffected: Bicep creates Cosmos DB containers and role assignments and the blob containers, and APIM writes the partner keys to Key Vault, all through ARM.
+- The deployer has no network path to Cosmos DB, SQL or the enclave storage, and no data-plane role on them. The data seeding jobs (§3.11) run inside the networks.
+
+### 3.11 Data seeding jobs
+
+Component C23, code `src/data_seed` (package `shipyard_seed`), azd service `data-seed`. Two manually triggered Container Apps jobs seed the private data services from inside the networks (DATA-01, SEC-10):
+
+| Setting | Tower job `caj-seed-tower-<token>` | Enclave job `caj-seed-enclave-<token>` |
+|---|---|---|
+| Resource | `Microsoft.App/jobs@2025-01-01`: `triggerType: 'Manual'`, `manualTriggerConfig: { parallelism: 1, replicaCompletionCount: 1 }`, `replicaTimeout: 1800`, `replicaRetryLimit: 0`, workload profile `Consumption`, one container `main` (0.5 vCPU / 1Gi) | same |
+| Environment | `cae-tower` | `cae-enclave` |
+| Identity (also pulls the image) | `id-seed-tower` | `id-seed-enclave` |
+| Image | Deployed by azd (`azd-service-name: data-seed`). Image upsert: `SERVICE_DATA_SEED_RESOURCE_EXISTS` keeps the deployed image; the placeholder is `mcr.microsoft.com/k8se/quickstart-jobs:latest` | Placeholder; the postdeploy hook starts each execution with the deployed data-seed image |
+| Steps | 1. Cosmos DB: `store.reseed()` of the operational containers from `data/seed` (in the image). 2. SQL: `data/sql/001_ledger.sql`, then the database user of `id-commit-api` and its grants ([05 §3](05-data-model-and-mock-data.md#3-ledger-azure-sql)) | Upload of the enclave documents that the hook passes, `overwrite=True` |
+| Roles | Cosmos DB Built-in Data Contributor on `/dbs/shipyard` (R04); Microsoft Entra administrator of the SQL server (§3.3); AcrPull (R01) | Storage Blob Data Contributor on `stenc<token>` (R17); AcrPull on the tower registry (R01, cross-RG) |
+
+- **Image.** `src/data_seed/Dockerfile` (build context: repository root) is `python:3.12-slim` plus `libltdl7 libkrb5-3 libgssapi-krb5-2` for `mssql-python`. It copies `src/shared/shipyard_common`, `src/data_seed/shipyard_seed`, `data/seed` and `data/sql`, never `data/enclave` (SEC-05). `CMD ["python", "-m", "shipyard_seed"]`; `SEED_TARGET` selects the steps.
+- **Enclave documents.** The client-confidential files of `data/enclave` never enter an image, a build context or a log. The postdeploy hook (§10.2) reads them on the deployer's machine and passes them to one execution of the enclave job in the environment variable `SEED_ENCLAVE_DOCUMENTS`: base64 of gzip-compressed JSON `{ "version": 1, "documents": [{ "container", "blob", "contentType", "data" (base64) }] }`, at most 96 KiB. Both sides accept only the containers `change-orders`, `design-extracts` and `reference` and blob names made of plain relative path segments. The value is part of the execution's template in the enclave resource group, so only principals with read access to that group can see it.
+- **Retries.** Each step retries HTTP 401/403, SQL login failure 18456 and database unavailable 40613 with exponential backoff (10 s to 60 s) for up to **10 minutes**, because data-plane role assignments and the SQL administrator take effect with a delay. Each step logs one line `[seed] <step>: <result>`; a failed step makes the execution fail.
+- **Idempotency.** Cosmos DB is restored to the baseline (`replace_all`, like the demo reset; ledger rows, proposals and runs are kept), the DDL is guarded by `IF NOT EXISTS`, the database user is created or re-created (stale SID) and the blobs are overwritten. Every `azd deploy` of `data-seed` runs it again; re-run it alone with `azd hooks run postdeploy --service data-seed`.
 
 ## 4. Role assignments (RBAC matrix)
 
@@ -396,10 +467,10 @@ Azure RBAC assignments use `Microsoft.Authorization/roleAssignments@2022-04-01` 
 
 | # | Principal | Role (definition ID) | Scope |
 |---|---|---|---|
-| R01 | `id-ui`, `id-orchestrator`, `id-solver`, `id-design-agent`, `id-partners` | AcrPull (`7f951dda-4ed3-4680-a7ca-43fe172d538d`) | registry (cross-RG for the enclave and partner identities) |
+| R01 | `id-ui`, `id-orchestrator`, `id-solver`, `id-seed-tower`, `id-design-agent`, `id-seed-enclave`, `id-partners` | AcrPull (`7f951dda-4ed3-4680-a7ca-43fe172d538d`) | registry (cross-RG for the enclave and partner identities) |
 | R02 | deployer | AcrPush (`8311e382-0749-4cb8-b61a-304f252e45ec`) | registry |
 | R03 | `id-orchestrator` | Cosmos DB Built-in Data Contributor (`00000000-0000-0000-0000-000000000002`) | `/dbs/shipyard/colls/proposals`, `/colls/runs`, `/colls/checkpoints` (three assignments) |
-| R04 | `id-commit-api`, deployer | Cosmos DB Built-in Data Contributor | `/dbs/shipyard` |
+| R04 | `id-commit-api`, `id-seed-tower` | Cosmos DB Built-in Data Contributor | `/dbs/shipyard` |
 | R05 | `id-yard-tools` | Cosmos DB Built-in Data Reader (`00000000-0000-0000-0000-000000000001`) | `/dbs/shipyard` |
 | R06 | `id-agent-risk` | Search Index Data Reader (`1407120a-92aa-4202-b7e9-c0e197c71c8f`) | search service |
 | R07 | deployer | Search Index Data Contributor (`8ebe5a00-799e-43f5-93ac-243d3dce84a7`), Search Service Contributor (`7ca78c08-252a-4471-8644-bb5ff32d4ba0`) | search service |
@@ -412,7 +483,7 @@ Azure RBAC assignments use `Microsoft.Authorization/roleAssignments@2022-04-01` 
 | R14 | `id-yard-tools`, `id-commit-api` | Storage Blob Data Owner (`b7e6dc6d-f1e8-4753-8033-0f276bb0955b`), Storage Queue Data Contributor (`974c5e8b-45b9-4653-ba55-5f855dd0fb88`), Storage Table Data Contributor (`0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3`) | `st<token>` |
 | R15 | `id-design-agent` | Storage Blob Data Reader (`2a2b9908-6ea1-4ae2-8e65-a410df84e7d1`) | `stenc<token>` |
 | R16 | `id-design-agent` | Storage Blob Data Contributor (`ba92f5b4-2d11-453d-a403-e96b0029c9fe`) | container `impact-summaries` only |
-| R17 | deployer | Storage Blob Data Contributor | `stenc<token>` (seeding) |
+| R17 | `id-seed-enclave` | Storage Blob Data Contributor | `stenc<token>` (seeding) |
 
 Cosmos DB data-plane assignments use `Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2025-04-15`:
 
@@ -420,7 +491,7 @@ Cosmos DB data-plane assignments use `Microsoft.DocumentDB/databaseAccounts/sqlR
 - `scope` = `<account id>/dbs/shipyard[/colls/<name>]`.
 - `name` = `guid(<scope>, <principal>, <role>)`.
 
-SQL database permissions are not ARM resources; the postprovision hook creates them (§10.2).
+SQL database permissions are not ARM resources. `id-seed-tower` is the Microsoft Entra administrator of the SQL server (§3.3); the tower seeding job uses it to create the ledger table and the database user of `id-commit-api` (§3.11).
 
 Microsoft Entra app-role assignments (`Microsoft.Graph/appRoleAssignedTo@v1.0`, §5):
 
@@ -434,8 +505,9 @@ Microsoft Entra app-role assignments (`Microsoft.Graph/appRoleAssignedTo@v1.0`, 
 Explicitly **absent** (verified by VAL-C02):
 
 - No agent identity has a Cosmos DB role.
-- No identity except `id-commit-api` has a SQL user.
-- No identity other than `id-design-agent` has a role on the enclave storage or enclave model.
+- No identity except `id-commit-api` has a SQL user. `id-seed-tower` is the server administrator and is attached only to the tower seeding job.
+- No identity other than `id-design-agent` and `id-seed-enclave` (upload only) has a role on the enclave storage, and no identity other than `id-design-agent` has one on the enclave model.
+- The deployer has no data-plane role on Cosmos DB, the SQL database or the enclave storage (SEC-10).
 - `id-agent-schedule` has no role at all.
 
 ## 5. Entra applications
@@ -522,6 +594,8 @@ Values come from Bicep. The variable meanings are in [06 §9](06-interfaces.md#9
 | `partners` | `PUBLIC_BASE_URL=https://<partners fqdn>` |
 | `yard-tools` | identity-based host settings (§3.6), `DATA_BACKEND=azure`, `COSMOS_ENDPOINT`, `COSMOS_DATABASE=shipyard` |
 | `commit-api` | identity-based host settings (§3.6), `AUTH_MODE=entra`, `DATA_BACKEND=azure`, `API_AUDIENCE=<api URI>,<api client ID>`, `COSMOS_ENDPOINT`, `COSMOS_DATABASE=shipyard`, `SQL_SERVER=<server>.database.windows.net`, `SQL_DATABASE=shipyard-ledger`, `ORCHESTRATOR_CLIENT_ID` |
+| `data-seed` (tower job) | `SEED_TARGET=tower`, `COSMOS_ENDPOINT`, `COSMOS_DATABASE=shipyard`, `SQL_SERVER=<server>.database.windows.net`, `SQL_DATABASE=shipyard-ledger`, `COMMIT_API_IDENTITY_NAME`, `COMMIT_API_CLIENT_ID` |
+| `caj-seed-enclave` (enclave job) | `SEED_TARGET=enclave`, `ENCLAVE_BLOB_ENDPOINT`; the postdeploy hook adds the enclave documents per execution (§3.11) |
 
 - `COMMIT_API_URL` = `https://<func-commit defaultHostName>`.
 - Function apps do not set `SHIPYARD_DATA_DIR`. `function_app.py` sets its default to the vendored `data` folder next to it before settings are read (§10.1).
@@ -622,11 +696,12 @@ The depth is fixed, so the expression needs no recursion. Split the token lists 
 | `SQL_SERVER`, `SQL_SERVER_NAME`, `SQL_DATABASE` | FQDN, resource name, `shipyard-ledger` |
 | `ENCLAVE_BLOB_ENDPOINT`, `ENCLAVE_STORAGE_NAME` | enclave blob endpoint, account name |
 | `KEY_VAULT_URI` | vault URI |
+| `SEED_TOWER_JOB_NAME`, `SEED_ENCLAVE_JOB_NAME` | names of the data seeding jobs (§3.11), used by `postdeploy.py` |
 | `AZURE_OPENAI_ENDPOINT`, `CONTENT_SAFETY_ENDPOINT`, `FOUNDRY_PROJECT_ENDPOINT` | tower Foundry endpoints (§3.4) |
 | `APPLICATIONINSIGHTS_CONNECTION_STRING`, `LOG_ANALYTICS_WORKSPACE_ID` | connection string, workspace `customerId` (KQL in 10) |
 | `UI_CLIENT_ID`, `UI_APP_ID_URI`, `API_CLIENT_ID`, `API_APP_ID_URI`, `ENCLAVE_APP_ID_URI`, `TOOLS_APP_ID_URI`, `PARTNERS_APP_ID_URI` | Entra applications (§5) |
 | `ENTRA_APP_UNIQUE_NAMES` | comma-separated `uniqueName`s (empty in `existing` mode), used by `postdown.py` |
-| `ORCHESTRATOR_CLIENT_ID`, `COMMIT_API_CLIENT_ID`, `COMMIT_API_IDENTITY_NAME` | client IDs and name used by the hook (SQL user) |
+| `ORCHESTRATOR_CLIENT_ID`, `COMMIT_API_CLIENT_ID`, `COMMIT_API_IDENTITY_NAME` | client IDs of `id-orchestrator` and `id-commit-api` and the name of `id-commit-api` (its SQL user; the tower seeding job receives the same values as settings, §3.11) |
 | `ID_UI_PRINCIPAL_ID`, `ORCHESTRATOR_PRINCIPAL_ID`, `RISK_PRINCIPAL_ID`, `SAFETY_PRINCIPAL_ID`, `NEGOTIATION_PRINCIPAL_ID`, `APIM_PRINCIPAL_ID` | object IDs (checklist of §6, VAL-C02) |
 | `ENTRA_MODE`, `LLM_MODE` | parameter values |
 
@@ -672,6 +747,14 @@ services:
     host: containerapp
     resourceGroup: ${AZURE_PARTNERS_RESOURCE_GROUP}
     docker: { path: ./Dockerfile, context: ../.., remoteBuild: true }
+  data-seed:
+    project: ./src/data_seed
+    language: python
+    host: containerapp
+    docker: { path: ./Dockerfile, context: ../.., remoteBuild: true }
+    hooks:
+      postdeploy:
+        run: ../../infra/hooks/postdeploy.py
   yard-tools:
     project: ./src/yard_tools
     language: python
@@ -707,6 +790,8 @@ Verified azd behaviour (azd 1.37.1):
   - its working directory is the script's directory;
   - when a `requirements.txt` sits next to the script, azd creates a virtual environment (`infra/hooks/hooks_env/`, git-ignored) and installs it;
   - all azd environment values are passed as environment variables.
+- **Container Apps jobs.** `host: containerapp` also deploys to a `Microsoft.App/jobs` resource tagged with `azd-service-name` (azd ≥ 1.23.8): azd builds and pushes the image, updates the job's image and sets `SERVICE_<NAME>_RESOURCE_EXISTS` for it. A job has no endpoint.
+- **Service hooks.** The `run` path of a service hook is relative to the service project; azd only accepts scripts inside the project root. `../../infra/hooks/postdeploy.py` therefore runs like the global hooks (working directory `infra/hooks`, virtual environment `infra/hooks/hooks_env`). `azd up` and `azd deploy` run it after the `data-seed` image is deployed.
 - **Inline service hooks.** These run with the service's project directory as the working directory. `vendor_shared.py` therefore copies into the current directory:
   - `src/shared/shipyard_common` → `./shipyard_common`;
   - with `--with-seed`, also `data/seed` → `./data/seed`.
@@ -716,11 +801,11 @@ Verified azd behaviour (azd 1.37.1):
 
 ### 10.2 Hooks
 
-All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirements.txt`: `azure-identity`, `azure-cosmos`, `azure-search-documents`, `azure-storage-blob`, `mssql-python`, `httpx`, pinned). No Azure CLI (DEP-03).
+All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirements.txt`: `azure-identity`, `azure-search-documents`, `httpx`, pinned). No Azure CLI (DEP-03). The hooks never connect to Cosmos DB, SQL or the enclave storage: these have no public endpoint, and the data seeding jobs seed them inside the networks (§3.11).
 
 - **Credential.** Hooks use `AzureDeveloperCliCredential(tenant_id=AZURE_TENANT_ID)`, i.e. the `azd auth login` identity.
 - **ARM calls.** They use `httpx` against `https://management.azure.com` with a token for `https://management.azure.com/.default`.
-- **Shared code.** Hooks import `shipyard_common` by adding `<repo>/src/shared` to `sys.path`.
+- **Shared code.** No hook imports `shipyard_common`. `postdeploy.py` imports the standard-library module `shipyard_seed.documents` by adding `<repo>/src/data_seed` to `sys.path` (`hooklib.use_seed_code()`).
 - **Output.** Every step logs one line `[hook] <step>: <result>`.
 - **Errors.** A failure exits non-zero with an actionable message.
 
@@ -729,32 +814,29 @@ All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirement
 1. Python ≥ 3.12 and `AZURE_LOCATION`, `AZURE_SUBSCRIPTION_ID` and `AZURE_PRINCIPAL_ID` are set.
 2. Register the resource providers if they are not registered (`POST …/providers/<ns>/register`, then poll until registered):
    - `Microsoft.App`, `Microsoft.ApiManagement`, `Microsoft.CognitiveServices`, `Microsoft.ContainerRegistry`, `Microsoft.DocumentDB`;
-   - `Microsoft.Insights`, `Microsoft.KeyVault`, `Microsoft.ManagedIdentity`, `Microsoft.OperationalInsights`;
+   - `Microsoft.Insights`, `Microsoft.KeyVault`, `Microsoft.ManagedIdentity`, `Microsoft.Network`, `Microsoft.OperationalInsights`;
    - `Microsoft.Search`, `Microsoft.Sql`, `Microsoft.Storage`, `Microsoft.Web`.
 3. Model availability (NFR-08):
    - Call `GET …/providers/Microsoft.CognitiveServices/locations/{location}/models?api-version=2024-10-01` and require each configured model name + version with the configured SKU.
    - Call `GET …/locations/{location}/usages?api-version=2024-10-01` and warn when `limit − currentValue` of `OpenAI.<SKU>.<model>` is below the requested capacity. For `small`, the tower and enclave capacities are summed.
    - A missing model fails with the list of available `gpt-*` models and versions in the region and how to set `SMALL_MODEL_*` / `REASONING_MODEL_*`.
 4. `ENTRA_MODE=existing` → all ten `EXISTING_*` values are set.
-5. Warn when soft-deleted Key Vaults, Cognitive Services accounts or API Management services tagged with this `azd-env-name` exist in the region (from earlier `azd down` without `--purge`).
+5. Public IP policy (§3.10): unless the feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress` is `Registered`, list the custom policy definitions (`$filter=policyType eq 'Custom'`) and the policy assignments of the subscription (`$filter=atScope()`), resolve the assigned policy sets and fail when an enforced assignment appends or modifies `Microsoft.Network/publicIPAddresses/ipTags`. The message names the policy and the feature registration. If the assignments can't be read, only warn.
+6. Warn when soft-deleted Key Vaults, Cognitive Services accounts or API Management services tagged with this `azd-env-name` exist in the region (from earlier `azd down` without `--purge`).
 
-**`postprovision.py`** (idempotent, DATA-01). Steps 1–4 retry on HTTP 403 with exponential backoff for up to **10 minutes**, because data-plane role assignments propagate slowly.
+**`postprovision.py`** (idempotent, DATA-01). Step 1 retries on HTTP 403 with exponential backoff for up to **10 minutes**, because data-plane role assignments propagate slowly.
 
-1. **Cosmos DB:** `store.reseed(CosmosStore(COSMOS_ENDPOINT, COSMOS_DATABASE, token_credential=<azd credential>), <repo>/data/seed)`.
-2. **Enclave storage:** upload every file under `data/enclave/` (except `work-type-map.json`) to the container named by its first path segment. Upload `data/enclave/work-type-map.json` to `reference/work-type-map.json`. Use `overwrite=True`.
-3. **AI Search:** `SearchIndexClient.create_or_update_index` with the index of [05 §4](05-data-model-and-mock-data.md#4-knowledge-index-azure-ai-search) (semantic configuration `default`), then `SearchClient.merge_or_upload_documents` with `data/knowledge/knowledge-documents.json`.
-4. **SQL ledger:**
-   1. Detect the client's public IP (`https://api.ipify.org`).
-   2. `PUT …/Microsoft.Sql/servers/{SQL_SERVER_NAME}/firewallRules/azd-hook-<ip with dashes>?api-version=2023-08-01`.
-   3. Connect with `mssql_python.connect("Server=tcp:<SQL_SERVER>,1433;Database=shipyard-ledger;Encrypt=yes;TrustServerCertificate=no", token_provider=<azd credential>)`.
-   4. Execute `data/sql/001_ledger.sql`.
-   5. Create the user of `id-commit-api` if missing (dynamic SQL). The user name is `COMMIT_API_IDENTITY_NAME` and the SID is derived from the client ID: `CREATE USER [<name>] WITH SID = <0x… 16 bytes of the client ID GUID in little-endian GUID byte order>, TYPE = E`.
-   6. `GRANT SELECT, INSERT ON ledger.ScheduleLedger TO [<name>]`.
-   7. Delete the temporary firewall rule in a `finally` block.
+1. **AI Search:** `SearchIndexClient.create_or_update_index` with the index of [05 §4](05-data-model-and-mock-data.md#4-knowledge-index-azure-ai-search) (semantic configuration `default`), then `SearchClient.merge_or_upload_documents` with `data/knowledge/knowledge-documents.json`. AI Search keeps its public endpoint (Entra only).
+2. **`ENTRA_MODE=existing`:** print the checklist of §6.
+3. **Summary:** print `UI_URL`, the next steps (`azd deploy` if not run by `azd up`; seeding by the `data-seed` postdeploy hook; warm-up in the presenter panel) and the roles of the deployer.
 
-   The SID bytes are computed in Python with `uuid.UUID(client_id).bytes_le`, which equals SQL Server's `CAST(<uniqueidentifier> AS VARBINARY(16))`.
-5. **`ENTRA_MODE=existing`:** print the checklist of §6.
-6. **Summary:** print `UI_URL`, the next steps (`azd deploy` if not run by `azd up`, warm-up in the presenter panel) and the roles of the deployer.
+**`postdeploy.py`** (service hook of `data-seed`, idempotent, DATA-01, SEC-10). It seeds Cosmos DB, the SQL ledger and the enclave storage through the data seeding jobs (§3.11). ARM calls use `api-version=2025-01-01`.
+
+1. **Image:** `GET` the tower job and read the image of its container `main`. The placeholder image means that the service is not deployed yet: fail with "deploy the seed image first with `azd deploy data-seed`".
+2. **Tower job:** `POST …/jobs/caj-seed-tower-<token>/start` without a body. The start is an asynchronous operation: on `202`, poll the `Location` header until it returns the execution `name`.
+3. **Enclave job:** `GET` the enclave job, then `POST …/jobs/caj-seed-enclave-<token>/start` with an execution template: the job's container `main` (name, resources, environment) with the tower job's image and `SEED_ENCLAVE_DOCUMENTS` added. The documents come from `data/enclave` with the blob layout of [05 §5](05-data-model-and-mock-data.md#5-enclave-documents): `work-type-map.json` goes to `reference/`, every other file to the container named by its first path segment.
+4. **Wait:** poll `GET …/executions/<name>` every 15 s until both executions reach a terminal status (`Succeeded`, `Failed`, `Stopped`, `Degraded`), for at most 30 minutes.
+5. **Result:** a failed start or an execution that did not succeed is logged with the job's portal location (*Execution history* has the console logs) and makes the hook exit 1, which stops `azd up`. Re-run with `azd hooks run postdeploy --service data-seed`.
 
 **`postdown.py`:**
 
@@ -764,7 +846,7 @@ All hooks are Python 3.12 and use only Python packages (`infra/hooks/requirement
   - then `DELETE /directory/deletedItems/{id}` (permanent delete, so the `uniqueName` can be reused).
 - Missing applications are skipped. A Graph failure prints the manual cleanup steps and exits with 0, so teardown of Azure resources is never blocked.
 
-`azd down --purge --force` deletes the three resource groups (all tagged with `azd-env-name`) and purges Key Vault, Foundry resources and API Management. `postdown.py` then removes the Entra applications (DEP-05, VAL-C07).
+`azd down --purge --force` deletes the three resource groups (all tagged with `azd-env-name`) with their networks, private endpoints, private DNS zones and jobs, and purges Key Vault, Foundry resources and API Management. `postdown.py` then removes the Entra applications (DEP-05, VAL-C07).
 
 ## 11. Footprint and cost
 
@@ -774,12 +856,13 @@ Lowest SKUs that satisfy the demo (NFR-05). Approximate list prices, for orienta
 |---|---|---|
 | API Management | Basic v2, 1 unit | Largest fixed cost (~USD 150/month) |
 | AI Search | Basic | ~USD 75/month |
-| Container Apps | Consumption, 5 apps × 1 replica always on | vCPU-seconds while running |
+| Container Apps | Consumption, 5 apps × 1 replica always on; 2 seeding jobs | vCPU-seconds while running (a seeding execution takes a few minutes) |
 | Functions | Flex Consumption, 2 apps × 1 always-ready instance (2 GB) | always-ready baseline + executions |
 | Azure SQL | Basic (5 DTU) | ~USD 5/month |
 | Cosmos DB | Serverless | Request units consumed |
 | Foundry models | GlobalStandard | Tokens; one replan ≈ 5 narration calls + 1 briefing + 1 summary + 1 enclave summary |
 | ACR / Key Vault / Log Analytics / App Insights / Storage | Basic / Standard / PerGB2018 | Small |
+| Private endpoints / private DNS zones | 7 endpoints, 7 zones (§3.10) | ~USD 7/month per endpoint plus processed data; ~USD 0.50/month per zone. Virtual networks are free |
 
 Tear down after the demo with `azd down --purge --force` ([11 §6](11-deployment.md#6-teardown)).
 
@@ -791,7 +874,8 @@ Verified in this repository's toolchain:
 - The Graph Bicep syntax of §5: applications, service principals, `appRoleAssignedTo`, nested `federatedIdentityCredentials` and `oauth2PermissionGrants`.
 - `deployer()` (`objectId`, `userPrincipalName`, `tenantId`).
 - The azd `azure.yaml` schema fields of §10.1, the Python hook executor and the hook working directories (azd 1.37.1).
-- The resource names that `bicep snapshot` predicts pass azd's reserved-name preflight check (§2.2).
+- The resource names that `bicep snapshot` predicts pass azd's reserved-name preflight check (§2.2); private DNS zones are exempt from it (azd ≥ 1.24.2).
+- azd deploys `Microsoft.App/jobs` with `host: containerapp` (azd ≥ 1.23.8) and resolves service hooks inside the project root (§10.1).
 - `mssql-python` 1.16 `token_provider=` with an `azure-identity` credential.
 
 Not verifiable without a subscription. Each is covered by a cloud validation in [12-validation.md](12-validation.md) and a fallback:
@@ -804,3 +888,5 @@ Not verifiable without a subscription. Each is covered by a cloud validation in 
 | Tenant policy blocks custom identifier URIs or app creation | VAL-C01 | `entraMode=existing` (§6) |
 | MCP triggers not covered by the always-ready `http` group | VAL-C04 first-run latency | Warm-up (06 §3) |
 | Placeholder image port ≠ target port during the first provision | VAL-C01 | None needed: the first `azd deploy` replaces the image |
+| A seeding execution fails (for example a role assignment that takes longer than 10 minutes to propagate) | postdeploy hook result, VAL-C01 | `azd hooks run postdeploy --service data-seed` (idempotent); the job's *Execution history* shows the console logs |
+| An environment created before the private networking cannot be updated in place (`vnetConfiguration` is immutable) | VAL-C01 | `azd down --purge --force`, then `azd up` |

@@ -58,8 +58,8 @@ Actors:
 
 | Zone | Resource group (default name) | Purpose | Boundary rule |
 |---|---|---|---|
-| Client enclave | `rg-<env>-enclave` | Holds client-confidential change orders and design extracts and the model deployment that reads them | Only the **impact delta** (activity IDs, duration deltas, dock needs) leaves, validated against a strict schema (SEC-05) |
-| Control tower | `rg-<env>-tower` | The yard's agents, data, solver, APIs, UI and shared services | Agents propose; only a planner's delegated token can commit (SEC-03) |
+| Client enclave | `rg-<env>-enclave` | Holds client-confidential change orders and design extracts and the model deployment that reads them | Only the **impact delta** (activity IDs, duration deltas, dock needs) leaves, validated against a strict schema (SEC-05). The storage is reachable only through a private endpoint in the enclave network, which is not connected to the tower network (SEC-10) |
+| Control tower | `rg-<env>-tower` | The yard's agents, data, solver, APIs, UI and shared services | Agents propose; only a planner's delegated token can commit (SEC-03). Cosmos DB, SQL and Key Vault are reachable only through private endpoints in the tower network (SEC-10) |
 | Subcontractor sandbox | `rg-<env>-partners` | Simulates external partner agents | Only allow-listed work-package fields cross APIM (SEC-06); replies are untrusted text (SEC-07) |
 | Identity plane | Microsoft Entra tenant | App registrations, app roles, scopes, managed identities | Created by Bicep (Microsoft Graph extension) |
 
@@ -79,16 +79,17 @@ Actors:
 | C10 | Yard tools — MCP server | Azure Functions MCP extension, read-only tools over simulated MES, 4D planning, PTW, roster and `check_offer` | Functions Flex Consumption, always ready 1 | `src/yard_tools` | `yard-tools` | Public, Easy Auth (agent identities only) | `id-yard-tools` | SIM |
 | C11 | Schedule Commit API | HTTP functions: commit, ledger read, reset, PTW permit issue | Functions Flex Consumption, always ready 1 | `src/commit_api` | `commit-api` | Public, JWT validated in code (delegated only) | `id-commit-api` | — |
 | C12 | API Management — A2A gateway | One HTTP API, product and subscription key per partner; allowlist request policy; managed identity to backend; tracing | API Management Basic v2 | `infra/modules/tower/apim.bicep` | — | Public | `id-apim` (user-assigned) | — |
-| C13 | Azure Cosmos DB | Synthetic yard data, proposals, runs, checkpoints | Cosmos DB for NoSQL, serverless | `src/shared/shipyard_common/store.py` | — | Public, Entra only | — | — |
-| C14 | Azure SQL Database — ledger | Append-only ledger table | Azure SQL Database (Basic) | `data/sql/001_ledger.sql` | — | Public, Entra only | — | — |
+| C13 | Azure Cosmos DB | Synthetic yard data, proposals, runs, checkpoints | Cosmos DB for NoSQL, serverless | `src/shared/shipyard_common/store.py` | — | Private endpoint (tower network), Entra only | — | — |
+| C14 | Azure SQL Database — ledger | Append-only ledger table | Azure SQL Database (Basic) | `data/sql/001_ledger.sql` | — | Private endpoint (tower network), Entra only | — | — |
 | C15 | Foundry Models — regional deployment | Reasoning model + small model, guardrail policy, Prompt Shields | Foundry resource (AI Services) + project | `infra/modules/tower/foundry.bicep` | — | Public, Entra only | — | — |
 | C16 | Foundry IQ (AI Search) | Index `shipyard-knowledge` (contract clauses, hot-work rules), connected to the Foundry project | Azure AI Search Basic | `infra/modules/tower/search.bicep` | — | Public, Entra only | — | — |
 | C17 | Foundry Models — enclave deployment | Small model used only by C07 | Foundry resource + project (enclave RG) | `infra/modules/enclave/foundry.bicep` | — | Public, Entra only | — | — |
-| C18 | Blob Storage — change orders | Containers `change-orders`, `design-extracts`, `reference` | Storage account (enclave RG) | `data/enclave` | — | Public, Entra only | — | SIM |
+| C18 | Blob Storage — change orders | Containers `change-orders`, `design-extracts`, `reference` | Storage account (enclave RG) | `data/enclave` | — | Private endpoint (enclave network), Entra only | — | SIM |
 | C19 | Microsoft Entra ID + Agent ID | App registrations, app roles, scopes, managed identities (one per agent) | Entra ID (Graph Bicep extension) | `infra/modules/identity` | — | — | — | — |
 | C20 | Application Insights + Log Analytics | One trace per run; rehearsal numbers | Application Insights (workspace-based) | `src/shared/shipyard_common/telemetry.py` | — | — | — | — |
-| C21 | Key Vault + Container Registry | Partner subscription keys; images | Key Vault (RBAC), ACR Basic | `infra/modules/tower` | — | — | — | — |
+| C21 | Key Vault + Container Registry | Partner subscription keys; images | Key Vault (RBAC, private endpoint), ACR Basic | `infra/modules/tower` | — | — | — | — |
 | C22 | Foundry guardrails + evaluations | RAI policy on deployments; evaluation runner over the scenario set; rehearsal script | Foundry + local runner | `evals/`, `scripts/rehearse.py` | — | — | — | — |
+| C23 | — (deployment support, not drawn) | Data seeding jobs: Cosmos DB baseline, SQL ledger schema and user, enclave documents, run from inside the networks | Container Apps jobs (tower and enclave env) | `src/data_seed` | `data-seed` | None (manual trigger by the postdeploy hook) | `id-seed-tower`, `id-seed-enclave` | — |
 
 ## 4. Agent workflow (state graph)
 
@@ -176,6 +177,7 @@ Stage time budget (NFR-01, Azure, p95): change lands ≤ 20 s · agents replan �
 | F10 | Commit | SPA → BFF → Commit API | HTTPS JSON | Planner token obtained by OBO (`Schedule.Commit` + `Planner`) | `CommitRequest` → `CommitResponse` | Delegated-only validation in code (SEC-03) |
 | F11 | Ledger | Commit API → SQL | TDS | `id-commit-api` (insert/select on the ledger table only) | `LedgerRow` | Append-only ledger table (DATA-03) |
 | F12 | Permit issue | SPA → BFF → Commit API (PTW simulator) | HTTPS JSON | Safety officer token obtained by OBO (`Permit.Issue` + `SafetyOfficer`) | `PermitIssueRequest` | Agents cannot obtain this scope (SEC-04) |
+| F13 | Seeding (deployment only) | postdeploy hook → seeding jobs → Cosmos DB, SQL, enclave Blob | ARM job start; HTTPS and TDS through private endpoints | Deployer (ARM); `id-seed-tower`, `id-seed-enclave` | Seed data, ledger DDL; enclave documents per execution | Runs inside the networks (SEC-10); enclave documents never enter an image (SEC-05) |
 
 ## 7. Deployment topology
 
@@ -183,27 +185,37 @@ Stage time budget (NFR-01, Azure, p95): change lands ≤ 20 s · agents replan �
 flowchart LR
   subgraph sub[Subscription — one region]
     subgraph rgT[rg-env-tower]
-      envT[Container Apps env: tower<br/>ui · orchestrator · solver]
-      funcs[Function apps Flex: yard-tools · commit-api]
+      subgraph vnetT[vnet-tower]
+        envT[Container Apps env: tower<br/>ui · orchestrator · solver · seeding job]
+        funcs[Function apps Flex: yard-tools · commit-api<br/>VNet integration]
+        peT[Private endpoints: Cosmos DB · SQL · Key Vault · Functions storage]
+      end
       apim[APIM Basic v2]
-      data[Cosmos DB serverless · SQL Basic · AI Search Basic]
-      ai[Foundry resource + project: reasoning + small model]
-      shared[ACR · Key Vault · Log Analytics · App Insights · managed identities]
+      data[Cosmos DB serverless · SQL Basic · Key Vault<br/>no public endpoint]
+      ai[Foundry resource + project: reasoning + small model · AI Search Basic]
+      shared[ACR · Log Analytics · App Insights · managed identities]
     end
     subgraph rgE[rg-env-enclave]
-      envE[Container Apps env: enclave<br/>design-agent]
-      st[Storage: change orders]
+      subgraph vnetE[vnet-enclave]
+        envE[Container Apps env: enclave<br/>design-agent · seeding job]
+        peE[Private endpoint: enclave storage]
+      end
+      st[Storage: change orders<br/>no public endpoint]
       aiE[Foundry resource + project: small model]
     end
     subgraph rgP[rg-env-partners]
       envP[Container Apps env: partners<br/>partners]
     end
   end
+  peT --- data
+  peE --- st
 ```
 
-- One Azure Container Registry (tower) serves all three Container Apps environments. Every Container App pulls with its own managed identity (`AcrPull`).
+- One Azure Container Registry (tower) serves all three Container Apps environments. Every Container App and job pulls with its own managed identity (`AcrPull`).
 - Each Container Apps environment sends logs to the shared Log Analytics workspace. Each app exports traces to the shared Application Insights.
-- Networking is public with authentication on every endpoint (ASM-04). Solver and Orchestrator use internal ingress, so they are reachable only from apps in the tower environment.
+- Cosmos DB, SQL, Key Vault and both storage accounts have no public endpoint (SEC-10, [ADR-16](04-architecture-decisions.md#adr-16)). The tower apps, the function apps (VNet integration) and the tower seeding job reach them through private endpoints in `vnet-tower`. The design agent and the enclave seeding job reach the enclave storage through its private endpoint in `vnet-enclave`. The two networks are not connected.
+- The other endpoints are public with authentication on every caller (ASM-04). Solver and Orchestrator use internal ingress, so they are reachable only from apps in the tower environment (SEC-09).
+- Seeding runs inside the networks: the `data-seed` postdeploy hook starts one execution of each seeding job (F13, [08 §3.11](08-infrastructure.md#311-data-seeding-jobs)).
 
 ## 8. Local topology (offline mode)
 

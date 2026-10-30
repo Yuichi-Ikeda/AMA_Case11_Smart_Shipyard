@@ -9,13 +9,10 @@ from __future__ import annotations
 
 import ast
 import functools
-import io
 import json
 import re
 import sys
-import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -23,7 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.infra.support import HOOKS_DIR, INFRA_DIR, REPO_ROOT, FakeCredential
+from tests.infra.support import HOOKS_DIR, INFRA_DIR, REPO_ROOT, FakeCredential, Sent, sdk_transport
 
 SUBSCRIPTION = "00000000-0000-0000-0000-0000000000aa"
 ENV_NAME = "demo"
@@ -309,6 +306,112 @@ def test_preprovision_warns_about_soft_deleted_resources(
     )
 
 
+FEATURE = (
+    f"/subscriptions/{SUBSCRIPTION}/providers/Microsoft.Features/providers/Microsoft.Network/features/"
+    "AllowBringYourOwnPublicIpAddress"
+)
+POLICY_BASE = f"/subscriptions/{SUBSCRIPTION}/providers/Microsoft.Authorization"
+MG_POLICIES = "/providers/Microsoft.Management/managementGroups/mg-1/providers/Microsoft.Authorization"
+TAG_DEFINITION = {
+    "id": f"{MG_POLICIES}/policyDefinitions/PublicIPAddress_Tags_Append",
+    "properties": {
+        "displayName": "SFI-NS2.1 IP allocations with Service Tags",
+        "parameters": {"effect": {"defaultValue": "append"}},
+        "policyRule": {
+            "if": {"allOf": [{"field": "type", "equals": "Microsoft.Network/publicIPAddresses"}]},
+            "then": {
+                "effect": "[parameters('effect')]",
+                "details": [
+                    {
+                        "field": "Microsoft.Network/publicIPAddresses/ipTags[*]",
+                        "value": {"ipTagType": "FirstPartyUsage", "tag": "/Unprivileged"},
+                    }
+                ],
+            },
+        },
+    },
+}
+OTHER_DEFINITION = {
+    "id": f"{MG_POLICIES}/policyDefinitions/StorageAccount_PublicNetwork_Modify",
+    "properties": {
+        "displayName": "Secure PaaS resources - Storage accounts",
+        "policyRule": {
+            "if": {"field": "type", "equals": "Microsoft.Storage/storageAccounts"},
+            "then": {"effect": "modify", "details": {"operations": [{"field": "x", "value": "Disabled"}]}},
+        },
+    },
+}
+
+
+def _policy_routes(fake: FakeAzure, assignments: list[dict[str, Any]], set_effect: str = "append") -> None:
+    policy_set = {
+        "properties": {
+            "parameters": {"tagEffect": {"defaultValue": set_effect}},
+            "policyDefinitions": [
+                {"policyDefinitionId": OTHER_DEFINITION["id"]},
+                {
+                    "policyDefinitionId": TAG_DEFINITION["id"].upper(),
+                    "parameters": {"effect": {"value": "[parameters('tagEffect')]"}},
+                },
+            ],
+        }
+    }
+    fake.on("GET", f"{POLICY_BASE}/policyDefinitions", reply(200, {"value": [TAG_DEFINITION, OTHER_DEFINITION]}))
+    fake.on("GET", f"{POLICY_BASE}/policyAssignments", reply(200, {"value": assignments}))
+    fake.on("GET", f"{MG_POLICIES}/policySetDefinitions/deploy-policies", reply(200, policy_set))
+
+
+def test_preprovision_detects_policies_that_tag_public_ips(preprovision: ModuleType, hooklib: ModuleType) -> None:
+    """Covers: SEC-10, DEP-01, DEP-03 (VAL-C01)."""
+    registered = FakeAzure()
+    registered.on("GET", FEATURE, reply(200, {"properties": {"state": "Registered"}}))
+    assert preprovision.check_public_ip_policy(registered.client(hooklib), SUBSCRIPTION) == (
+        "feature Microsoft.Network/AllowBringYourOwnPublicIpAddress is registered"
+    )
+    assert registered.paths("GET") == [FEATURE], "no policy lookup when the feature is registered"
+
+    assignments = [
+        {
+            "name": "deploy",
+            "properties": {
+                "displayName": "Deploy and Modify Policies",
+                "policyDefinitionId": f"{MG_POLICIES}/policySetDefinitions/deploy-policies",
+                "enforcementMode": "Default",
+            },
+        },
+        {
+            "name": "audit-only",
+            "properties": {"policyDefinitionId": TAG_DEFINITION["id"], "enforcementMode": "DoNotEnforce"},
+        },
+    ]
+    tagged = FakeAzure()
+    tagged.on("GET", FEATURE, reply(200, {"properties": {"state": "Pending"}}))
+    _policy_routes(tagged, assignments)
+    with pytest.raises(hooklib.HookError) as raised:
+        preprovision.check_public_ip_policy(tagged.client(hooklib), SUBSCRIPTION)
+    message = str(raised.value)
+    assert message.startswith(
+        "Azure Policy 'Deploy and Modify Policies' (SFI-NS2.1 IP allocations with Service Tags: "
+        "FirstPartyUsage=/Unprivileged) adds IP tags to every public IP."
+    )
+    assert "(state: Pending; its registration needs approval)" in message
+    assert f"POST https://management.azure.com{FEATURE}/register?api-version=2021-07-01" in message
+    definitions = next(r for r in tagged.requests if r.url.path.endswith("/policyDefinitions"))
+    assert definitions.url.params["$filter"] == "policyType eq 'Custom'"
+    assignments_request = next(r for r in tagged.requests if r.url.path.endswith("/policyAssignments"))
+    assert assignments_request.url.params["$filter"] == "atScope()"
+
+    disabled = FakeAzure()
+    _policy_routes(disabled, assignments, set_effect="Disabled")
+    assert preprovision.check_public_ip_policy(disabled.client(hooklib), SUBSCRIPTION) == (
+        "no Azure Policy adds IP tags to public IPs"
+    ), "the effect resolves through the set parameters; an unknown feature state still checks the policies"
+
+    forbidden = FakeAzure()
+    forbidden.on("GET", f"{POLICY_BASE}/policyDefinitions", reply(403, {"error": {"code": "AuthorizationFailed"}}))
+    assert preprovision.check_public_ip_policy(forbidden.client(hooklib), SUBSCRIPTION) == "not checked"
+
+
 def _ready_subscription(hooklib: ModuleType) -> FakeAzure:
     fake = FakeAzure()
     requests = hooklib.model_requests({}, hooklib.parameter_defaults())
@@ -319,6 +422,8 @@ def _ready_subscription(hooklib: ModuleType) -> FakeAzure:
         rf"/subscriptions/{SUBSCRIPTION}/providers/[\w.]+/(deletedVaults|deletedAccounts|deletedservices)",
         reply(200, {"value": []}),
     )
+    fake.on("GET", FEATURE, reply(200, {"properties": {"state": "NotRegistered"}}))
+    fake.on("GET", f"{POLICY_BASE}/(policyDefinitions|policyAssignments)", reply(200, {"value": []}))
     return fake
 
 
@@ -332,7 +437,8 @@ def test_preprovision_run_checks_locally_before_calling_azure(
     for step in ("python", "environment", "entra mode", "deployer", "resource providers", "models"):
         assert re.search(rf"^\[hook\] {step}: (?!FAILED)", out, re.MULTILINE), step
     assert "[hook] soft-deleted resources: none for this environment" in out
-    assert "[hook] resource providers: 13 registered" in out
+    assert "[hook] resource providers: 14 registered" in out
+    assert "[hook] public IP policy: no Azure Policy adds IP tags to public IPs" in out
 
     untouched = _ready_subscription(hooklib)
     assert not preprovision.run({**BASE_ENV, "AZURE_ENV_NAME": "x" * 21}, arm=untouched.client(hooklib))
@@ -350,116 +456,8 @@ def test_preprovision_run_checks_locally_before_calling_azure(
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# postprovision: Cosmos DB, enclave storage, AI Search
+# postprovision: AI Search (Cosmos DB, SQL and enclave storage are seeded by the jobs, tests/data_seed)
 # ---------------------------------------------------------------------------------------------------------------------
-
-
-def test_seed_cosmos_restores_the_operational_baseline(
-    tmp_path: Path, postprovision: ModuleType, hooklib: ModuleType
-) -> None:
-    """Covers: DATA-01, DATA-02, DEP-04 (VAL-C01, VAL-U11)."""
-    hooklib.use_shared_code()
-    from shipyard_common import store
-
-    local = store.LocalJsonStore(tmp_path / "state", hooklib.SEED_DIR)
-    kept = next(name for name in store.CONTAINERS if name not in store.OPERATIONAL_CONTAINERS)
-    partition = store.CONTAINERS[kept].lstrip("/")
-    kept_doc = {"id": "kept-1", partition: "kept-1"}
-    local.replace_all(kept, [kept_doc])
-    local.replace_all("permits", [])
-    env = {"COSMOS_ENDPOINT": "https://cosmos-demo.documents.azure.com:443/", "COSMOS_DATABASE": "shipyard"}
-    expected = {name: len(store.load_seed(hooklib.SEED_DIR, name)) for name in store.OPERATIONAL_CONTAINERS}
-    message = (
-        f"{sum(expected.values())} documents in {len(expected)} operational containers of shipyard (baseline restored)"
-    )
-    assert postprovision.seed_cosmos(env, FakeCredential(), store_factory=lambda: local) == message
-    assert len(local.list("permits")) == expected["permits"] > 0
-    assert local.list(kept) == [kept_doc], "proposals, runs and checkpoints are kept"
-    assert postprovision.seed_cosmos(env, FakeCredential(), store_factory=lambda: local) == message
-
-
-@dataclass
-class Sent:
-    method: str
-    path: str
-    query: dict[str, str]
-    headers: Any
-    body: bytes
-
-    def json(self) -> Any:
-        return json.loads(self.body)
-
-
-def sdk_transport(handler: Callable[[Sent], tuple[int, Any]]) -> tuple[Any, list[Sent]]:
-    """``RequestsTransport`` for Azure SDK clients; every request is recorded and answered by ``handler``."""
-    requests = pytest.importorskip("requests")
-    from azure.core.pipeline.transport import RequestsTransport
-    from requests.adapters import HTTPAdapter
-    from urllib3.response import HTTPResponse
-
-    recorded: list[Sent] = []
-
-    class FakeAdapter(HTTPAdapter):
-        def send(
-            self,
-            request: Any,
-            stream: bool = False,
-            timeout: Any = None,
-            verify: Any = True,
-            cert: Any = None,
-            proxies: Any = None,
-        ) -> Any:
-            body = request.body
-            if hasattr(body, "read"):
-                body = body.read()
-            elif body is not None and not isinstance(body, bytes | str):
-                body = b"".join(body)
-            if isinstance(body, str):
-                body = body.encode()
-            url = urllib.parse.urlsplit(request.url)
-            sent = Sent(
-                request.method,
-                urllib.parse.unquote(url.path),
-                dict(urllib.parse.parse_qsl(url.query)),
-                request.headers,
-                body or b"",
-            )
-            recorded.append(sent)
-            status, payload = handler(sent)
-            content = b"" if payload is None else json.dumps(payload).encode()
-            headers = {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(content))}
-            raw = HTTPResponse(body=io.BytesIO(content), headers=headers, status=status, preload_content=False)
-            return self.build_response(request, raw)
-
-    session = requests.Session()
-    session.mount("https://", FakeAdapter())
-    return RequestsTransport(session=session, session_owner=False), recorded
-
-
-def test_upload_enclave_documents_overwrites_the_blobs(
-    monkeypatch: pytest.MonkeyPatch, postprovision: ModuleType, hooklib: ModuleType
-) -> None:
-    """Covers: DATA-01, SEC-05, DEP-04 (VAL-C01, VAL-C06)."""
-    blob_module = pytest.importorskip("azure.storage.blob")
-    transport, sent = sdk_transport(lambda request: (201, None))
-    monkeypatch.setattr(
-        blob_module, "BlobServiceClient", functools.partial(blob_module.BlobServiceClient, transport=transport)
-    )
-    credential = FakeCredential()
-    env = {"ENCLAVE_BLOB_ENDPOINT": "https://stencdemo.blob.core.windows.net/"}
-    result = postprovision.upload_enclave_documents(env, credential)
-    assert result == "8 files uploaded to change-orders, design-extracts, reference (overwrite)"
-    targets = {f"/{target.container}/{target.blob}": target for target in hooklib.enclave_blob_targets()}
-    assert [request.path for request in sent] == list(targets)
-    for request in sent:
-        target = targets[request.path]
-        assert request.method == "PUT"
-        assert request.headers["x-ms-blob-type"] == "BlockBlob"
-        assert request.headers["x-ms-blob-content-type"] == target.content_type
-        assert "If-None-Match" not in request.headers, "overwrite=True"
-        assert request.headers["Authorization"].startswith("Bearer ")
-        assert request.body == target.path.read_bytes()
-    assert set(credential.scopes) == {("https://storage.azure.com/.default",)}
 
 
 def _search_service(failed: frozenset[str] = frozenset()) -> Callable[[Sent], tuple[int, Any]]:
@@ -528,228 +526,11 @@ def test_load_knowledge_index_fails_when_documents_are_rejected(
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# postprovision: SQL ledger
-# ---------------------------------------------------------------------------------------------------------------------
-
-SQL_ENV = {
-    "AZURE_SUBSCRIPTION_ID": SUBSCRIPTION,
-    "AZURE_TOWER_RESOURCE_GROUP": "rg-demo-tower",
-    "SQL_SERVER": "sql-abc.database.windows.net",
-    "SQL_SERVER_NAME": "sql-abc",
-    "SQL_DATABASE": "shipyard-ledger",
-    "COMMIT_API_IDENTITY_NAME": "id-commit-api-abc",
-    "COMMIT_API_CLIENT_ID": "01234567-89ab-cdef-0123-456789abcdef",
-}
-FIREWALL_RULE = (
-    rf"/subscriptions/{SUBSCRIPTION}/resourceGroups/rg-demo-tower/providers/Microsoft.Sql/servers/sql-abc"
-    r"/firewallRules/(?P<rule>[\w-]+)"
-)
-FIREWALL_ERROR = (
-    "[Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Cannot open server 'sql-abc' requested by the login. "
-    "Client with IP address '198.51.100.23' is not allowed to access the server. (40615)"
-)
-
-
-def detect_ip_response(text: str, status: int = 200) -> Callable[..., httpx.Response]:
-    return lambda url, timeout: httpx.Response(status, text=text, request=httpx.Request("GET", url))
-
-
-def test_detect_public_ip_returns_ipv4_or_none(capsys: pytest.CaptureFixture[str], postprovision: ModuleType) -> None:
-    """Covers: DATA-01 (VAL-C01)."""
-    calls = []
-
-    def get(url: str, timeout: float) -> httpx.Response:
-        calls.append((url, timeout))
-        return detect_ip_response(" 203.0.113.7\n")(url, timeout)
-
-    assert postprovision.detect_public_ip(get) == "203.0.113.7"
-    assert calls == [("https://api.ipify.org", 15.0)]
-
-    def offline(url: str, timeout: float) -> httpx.Response:
-        raise httpx.ConnectError("name resolution failed")
-
-    for get_ip in (detect_ip_response("2001:db8::7"), detect_ip_response("", 503), offline):
-        assert postprovision.detect_public_ip(get_ip) is None
-    assert capsys.readouterr().out.count("[hook] sql firewall: WARNING cannot detect the public IP") == 3
-
-
-def _sql_server(delete_status: int = 200) -> tuple[FakeAzure, dict[str, Any]]:
-    """Firewall rules of the SQL server; PUT answers 202 with an Azure-AsyncOperation that succeeds."""
-    fake = FakeAzure()
-    rules: dict[str, Any] = {}
-
-    def put(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        rules[match["rule"]] = json.loads(request.content)
-        operation = f"https://management.azure.com/operations/{match['rule']}"
-        return httpx.Response(202, headers={"Azure-AsyncOperation": operation, "Retry-After": "1"})
-
-    def delete(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        if delete_status >= 300:
-            return httpx.Response(
-                delete_status, json={"error": {"code": "Conflict", "message": "operation in progress"}}
-            )
-        rules.pop(match["rule"], None)
-        return httpx.Response(delete_status)
-
-    fake.on("PUT", FIREWALL_RULE, put)
-    fake.on("DELETE", FIREWALL_RULE, delete)
-    fake.on("GET", r"/operations/[\w-]+", reply(200, {"status": "Succeeded"}))
-    return fake, rules
-
-
-def test_firewall_rules_are_added_and_removed(
-    capsys: pytest.CaptureFixture[str], postprovision: ModuleType, hooklib: ModuleType
-) -> None:
-    """Covers: DATA-01, DEP-04 (VAL-C06)."""
-    fake, rules = _sql_server()
-    firewall = postprovision.FirewallRules(fake.client(hooklib), SUBSCRIPTION, "rg-demo-tower", "sql-abc")
-    assert firewall.add("203.0.113.7") == "azd-hook-203-0-113-7"
-    assert rules == {
-        "azd-hook-203-0-113-7": {"properties": {"startIpAddress": "203.0.113.7", "endIpAddress": "203.0.113.7"}}
-    }
-    assert fake.paths("GET") == ["/operations/azd-hook-203-0-113-7"], "waits for the asynchronous operation"
-    assert firewall.remove_all()
-    assert rules == {} and firewall.rules == {}
-    assert {r.url.params["api-version"] for r in fake.requests if "firewallRules" in r.url.path} == {"2023-08-01"}
-
-    busy, remaining = _sql_server(delete_status=409)
-    firewall = postprovision.FirewallRules(busy.client(hooklib), SUBSCRIPTION, "rg-demo-tower", "sql-abc")
-    firewall.add("203.0.113.7")
-    assert not firewall.remove_all()
-    assert firewall.rules == {"203.0.113.7": "azd-hook-203-0-113-7"} and list(remaining) == ["azd-hook-203-0-113-7"]
-    assert "WARNING could not delete the temporary rule azd-hook-203-0-113-7" in capsys.readouterr().out
-
-
-class FakeCursor:
-    def __init__(self, connection: FakeConnection) -> None:
-        self.connection = connection
-        self.row: Any = None
-
-    def execute(self, operation: str, *parameters: Any, use_prepare: bool = True) -> FakeCursor:
-        self.connection.executed.append((operation, parameters, use_prepare))
-        if self.connection.fail_on and self.connection.fail_on in operation:
-            raise RuntimeError("[42000] Incorrect syntax near 'LEDGER'. (102)")
-        self.row = self.connection.rows.get(operation)
-        return self
-
-    def fetchone(self) -> Any:
-        return self.row
-
-
-class FakeConnection:
-    """The subset of ``mssql_python.Connection`` used by the hook."""
-
-    def __init__(self, rows: dict[str, Any], fail_on: str | None = None) -> None:
-        self.rows = rows
-        self.fail_on = fail_on
-        self.executed: list[tuple[str, tuple[Any, ...], bool]] = []
-        self.closed = False
-
-    def cursor(self) -> FakeCursor:
-        return FakeCursor(self)
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def test_setup_sql_ledger_applies_the_ddl_and_grants_the_commit_api(
-    postprovision: ModuleType, hooklib: ModuleType
-) -> None:
-    """Covers: DATA-01, DATA-03, SEC-02 (VAL-C01, VAL-C08)."""
-    fake, rules = _sql_server()
-    connection = FakeConnection(
-        {hooklib.COMMIT_API_USER_SQL: ("created",), hooklib.LEDGER_STATUS_SQL: ("APPEND_ONLY_LEDGER_TABLE", 0)}
-    )
-    credential = FakeCredential()
-    attempts: list[tuple[str, Any]] = []
-
-    def connect(connection_string: str, token_provider: Any) -> FakeConnection:
-        attempts.append((connection_string, token_provider))
-        if len(attempts) == 1:
-            raise RuntimeError(FIREWALL_ERROR)
-        return connection
-
-    sleeps: list[float] = []
-    result = postprovision.setup_sql_ledger(
-        SQL_ENV,
-        credential,
-        arm=fake.client(hooklib),
-        connect=connect,
-        public_ip=lambda: "203.0.113.7",
-        sleep=sleeps.append,
-        clock=lambda: 0.0,
-    )
-    assert result == (
-        "data/sql/001_ledger.sql applied (2 batches); ledger.ScheduleLedger APPEND_ONLY_LEDGER_TABLE with 0 rows; "
-        "database user [id-commit-api-abc] created, SELECT and INSERT granted"
-    )
-    connection_string = (
-        "Server=tcp:sql-abc.database.windows.net,1433;Database=shipyard-ledger;Encrypt=yes;TrustServerCertificate=no"
-    )
-    assert attempts == [(connection_string, credential)] * 2
-    assert sleeps == [10.0]
-    added = [path.rsplit("/", 1)[1] for path in fake.paths("PUT")]
-    assert added == ["azd-hook-203-0-113-7", "azd-hook-198-51-100-23"], "the IP reported by SQL error 40615 is added"
-    assert sorted(path.rsplit("/", 1)[1] for path in fake.paths("DELETE")) == sorted(added)
-    assert rules == {}
-    assert connection.closed
-    batches = hooklib.split_sql_batches(hooklib.LEDGER_SQL_FILE.read_text(encoding="utf-8"))
-    assert connection.executed == [(batch, (), False) for batch in batches] + [
-        (hooklib.COMMIT_API_USER_SQL, ("id-commit-api-abc", "0x67452301AB89EFCD0123456789ABCDEF"), False),
-        (hooklib.LEDGER_STATUS_SQL, (), False),
-    ]
-
-
-def test_setup_sql_ledger_always_removes_the_temporary_rules(postprovision: ModuleType, hooklib: ModuleType) -> None:
-    """Covers: DATA-01, DEP-04 (VAL-C06)."""
-    fake, rules = _sql_server()
-    broken = FakeConnection({}, fail_on="CREATE TABLE")
-    with pytest.raises(RuntimeError, match="Incorrect syntax"):
-        postprovision.setup_sql_ledger(
-            SQL_ENV,
-            FakeCredential(),
-            arm=fake.client(hooklib),
-            connect=lambda connection_string, credential: broken,
-            public_ip=lambda: "203.0.113.7",
-            sleep=no_sleep,
-            clock=lambda: 0.0,
-        )
-    assert broken.closed and rules == {} and len(fake.paths("DELETE")) == 1
-
-    def login_failed(connection_string: str, credential: Any) -> Any:
-        raise RuntimeError("Login failed for user '<token-identified principal>'. (18456)")
-
-    fake, rules = _sql_server()
-    with pytest.raises(RuntimeError, match="18456"):
-        postprovision.setup_sql_ledger(
-            SQL_ENV,
-            FakeCredential(),
-            arm=fake.client(hooklib),
-            connect=login_failed,
-            public_ip=lambda: "203.0.113.7",
-            sleep=no_sleep,
-            clock=lambda: 0.0,
-        )
-    assert rules == {} and len(fake.paths("DELETE")) == 1
-
-    untouched, _ = _sql_server()
-    with pytest.raises(hooklib.HookError, match="COMMIT_API_IDENTITY_NAME"):
-        postprovision.setup_sql_ledger(
-            {**SQL_ENV, "COMMIT_API_IDENTITY_NAME": "x]; DROP TABLE ledger.ScheduleLedger; --"},
-            FakeCredential(),
-            arm=untouched.client(hooklib),
-            connect=login_failed,
-            public_ip=lambda: "203.0.113.7",
-        )
-    assert untouched.requests == []
-
-
-# ---------------------------------------------------------------------------------------------------------------------
 # postprovision: run, checklist and summary
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def test_postprovision_run_continues_after_a_failed_step(
+def test_postprovision_run_reports_a_failed_step(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, postprovision: ModuleType, hooklib: ModuleType
 ) -> None:
     """Covers: DATA-01, DEP-01, DEP-04 (VAL-C01, VAL-C06)."""
@@ -765,16 +546,17 @@ def test_postprovision_run_continues_after_a_failed_step(
 
         return action
 
-    monkeypatch.setattr(postprovision, "seed_cosmos", step("cosmos"))
-    monkeypatch.setattr(postprovision, "upload_enclave_documents", step("storage"))
+    assert not hasattr(postprovision, "seed_cosmos"), "Cosmos DB has no public endpoint; the tower job seeds it"
     monkeypatch.setattr(postprovision, "load_knowledge_index", step("search", "index rejected"))
-    monkeypatch.setattr(postprovision, "setup_sql_ledger", step("sql"))
     assert not postprovision.run(env, credential=FakeCredential())
-    assert called == ["cosmos", "storage", "search", "sql"]
+    assert called == ["search"]
     out = capsys.readouterr().out.splitlines()
     assert "[hook] search index: FAILED - index rejected" in out
-    assert "[hook] sql ledger: sql done" in out
+    assert any(line.startswith("[hook] entra checklist: ENTRA_MODE=create;") for line in out)
     assert "[hook] summary: UI_URL https://ui.example/ (LLM_MODE=online)" in out
+    assert any(
+        line.startswith("[hook] summary: next: `azd up` deploys the services now and the data-seed") for line in out
+    )
     assert any(line.startswith("[hook] summary: FAILED steps: search index.") for line in out)
 
     monkeypatch.setattr(postprovision, "load_knowledge_index", step("search"))
@@ -783,7 +565,7 @@ def test_postprovision_run_continues_after_a_failed_step(
 
     assert not postprovision.run({"AZURE_SUBSCRIPTION_ID": SUBSCRIPTION}, credential=FakeCredential())
     out = capsys.readouterr().out
-    assert "[hook] postprovision: FAILED - missing azd environment values AZURE_TENANT_ID," in out
+    assert "[hook] postprovision: FAILED - missing azd environment values AZURE_TENANT_ID, SEARCH_ENDPOINT;" in out
 
 
 def test_postprovision_checklist_and_summary(
@@ -805,6 +587,190 @@ def test_postprovision_checklist_and_summary(
     assert summary[-1].startswith("FAILED steps: sql ledger.") and "azd hooks run postprovision" in summary[-1]
     service_principal = postprovision.summary_lines({"AZURE_PRINCIPAL_TYPE": "ServicePrincipal"}, defaults, [])
     assert "Planner" not in service_principal[3] and len(service_principal) == 4
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# postdeploy (data-seed service): the seeding jobs inside the virtual networks
+# ---------------------------------------------------------------------------------------------------------------------
+
+DEPLOY_ENV = {
+    "AZURE_SUBSCRIPTION_ID": SUBSCRIPTION,
+    "AZURE_TENANT_ID": "tenant-1",
+    "AZURE_TOWER_RESOURCE_GROUP": "rg-demo-tower",
+    "AZURE_ENCLAVE_RESOURCE_GROUP": "rg-demo-enclave",
+    "SEED_TOWER_JOB_NAME": "caj-seed-tower-abc",
+    "SEED_ENCLAVE_JOB_NAME": "caj-seed-enclave-abc",
+}
+TOWER_JOB = (
+    f"/subscriptions/{SUBSCRIPTION}/resourceGroups/rg-demo-tower/providers/Microsoft.App/jobs/caj-seed-tower-abc"
+)
+ENCLAVE_JOB = (
+    f"/subscriptions/{SUBSCRIPTION}/resourceGroups/rg-demo-enclave/providers/Microsoft.App/jobs/caj-seed-enclave-abc"
+)
+SEED_IMAGE = "crabc.azurecr.io/smart-shipyard-case11/data-seed-demo:azd-deploy-1793290000"
+ENCLAVE_JOB_ENV = [
+    {"name": "AZURE_CLIENT_ID", "value": "seed-enclave-client"},
+    {"name": "SEED_TARGET", "value": "enclave"},
+    {"name": "ENCLAVE_BLOB_ENDPOINT", "value": "https://stencabc.blob.core.windows.net/"},
+]
+START_OPERATION = "/subscriptions/x/providers/Microsoft.App/locations/swedencentral/containerappOperationResults/op-1"
+
+
+def _job(name: str, image: str, env: list[dict[str, str]]) -> dict[str, Any]:
+    container = {"name": "main", "image": image, "resources": {"cpu": 0.5, "memory": "1Gi"}, "env": env}
+    return {"name": name, "properties": {"template": {"containers": [container]}}}
+
+
+def _seed_jobs(
+    statuses: dict[str, list[str]], tower_image: str = SEED_IMAGE, enclave_start_status: int = 200
+) -> FakeAzure:
+    """The two jobs: the tower start is asynchronous (202 + Location), the enclave start answers at once."""
+    fake = FakeAzure()
+    polls = {label: iter(sequence) for label, sequence in statuses.items()}
+    last: dict[str, str] = {}
+
+    def execution(label: str) -> Responder:
+        def respond(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+            last[label] = next(polls[label], last.get(label, "Running"))
+            return httpx.Response(200, json={"name": match["name"], "properties": {"status": last[label]}})
+
+        return respond
+
+    fake.on("GET", TOWER_JOB, reply(200, _job("caj-seed-tower-abc", tower_image, [])))
+    fake.on(
+        "GET",
+        ENCLAVE_JOB,
+        reply(200, _job("caj-seed-enclave-abc", "mcr.microsoft.com/k8se/quickstart-jobs:latest", ENCLAVE_JOB_ENV)),
+    )
+    location = f"https://management.azure.com{START_OPERATION}"
+    fake.on("POST", f"{TOWER_JOB}/start", reply(202, None, {"Location": location, "Retry-After": "1"}))
+    fake.on("GET", START_OPERATION, reply(200, {"name": "caj-seed-tower-abc-x1"}))
+    enclave_start = {"name": "caj-seed-enclave-abc-y1"}
+    if enclave_start_status >= 300:
+        enclave_start = {"error": {"code": "ContainerAppJobStartFailed", "message": "quota exceeded"}}
+    fake.on("POST", f"{ENCLAVE_JOB}/start", reply(enclave_start_status, enclave_start))
+    fake.on("GET", rf"{TOWER_JOB}/executions/(?P<name>[\w-]+)", execution("tower"))
+    fake.on("GET", rf"{ENCLAVE_JOB}/executions/(?P<name>[\w-]+)", execution("enclave"))
+    return fake
+
+
+def test_postdeploy_starts_both_seeding_jobs_and_waits_for_them(
+    capsys: pytest.CaptureFixture[str], postdeploy: ModuleType, hooklib: ModuleType
+) -> None:
+    """Covers: DATA-01, SEC-10, SEC-05, DEP-01, DEP-04 (VAL-C01, VAL-C06)."""
+    fake = _seed_jobs({"tower": ["Running", "Succeeded"], "enclave": ["Succeeded"]})
+    sleeps: list[float] = []
+
+    assert postdeploy.run(DEPLOY_ENV, arm=fake.client(hooklib), sleep=sleeps.append, clock=lambda: 0.0)
+
+    assert fake.paths("POST") == [f"{TOWER_JOB}/start", f"{ENCLAVE_JOB}/start"]
+    tower_start, enclave_start = (request for request in fake.requests if request.method == "POST")
+    assert tower_start.content == b"", "the tower job runs its own template (seed data is in the image)"
+    template = json.loads(enclave_start.content)
+    [container] = template["containers"]
+    assert container["image"] == SEED_IMAGE, "the enclave job runs the deployed data-seed image"
+    assert container["name"] == "main" and container["resources"] == {"cpu": 0.5, "memory": "1Gi"}
+    env = {entry["name"]: entry["value"] for entry in container["env"]}
+    assert {name: env[name] for name in ("AZURE_CLIENT_ID", "SEED_TARGET", "ENCLAVE_BLOB_ENDPOINT")} == {
+        entry["name"]: entry["value"] for entry in ENCLAVE_JOB_ENV
+    }
+    hooklib.use_seed_code()
+    from shipyard_seed import documents
+
+    sent = {
+        (d.container, d.blob): (d.content_type, d.data)
+        for d in documents.decode_documents(env[documents.ENVIRONMENT_VARIABLE])
+    }
+    expected = {
+        (target.container, target.blob): (target.content_type, target.path.read_bytes())
+        for target in hooklib.enclave_blob_targets()
+    }
+    assert sent == expected and len(sent) == 8
+    assert {request.url.params["api-version"] for request in fake.requests if "/jobs/" in request.url.path} == {
+        "2025-01-01"
+    }
+    assert sleeps == [1.0, postdeploy.POLL_SECONDS]
+    out = capsys.readouterr().out.splitlines()
+    assert f"[hook] seed image: {SEED_IMAGE}" in out
+    assert (
+        "[hook] seed tower: execution caj-seed-tower-abc-x1 started (Cosmos DB baseline, SQL ledger schema and user)"
+        in out
+    )
+    assert "[hook] seed enclave: execution caj-seed-enclave-abc-y1 started (data/enclave documents)" in out
+    assert "[hook] seed enclave: execution caj-seed-enclave-abc-y1 Succeeded" in out
+    assert "[hook] seed tower: execution caj-seed-tower-abc-x1 Succeeded" in out
+    assert out[-1] == "[hook] summary: Cosmos DB, SQL ledger and enclave storage seeded inside the virtual networks"
+    assert all(SEED_IMAGE not in line or "seed image" in line for line in out)
+    assert not any(documents.ENVIRONMENT_VARIABLE in line for line in out), "the documents are never logged"
+
+
+def test_postdeploy_fails_on_the_placeholder_image_and_on_failed_executions(
+    capsys: pytest.CaptureFixture[str], postdeploy: ModuleType, hooklib: ModuleType
+) -> None:
+    """Covers: DATA-01, SEC-10, DEP-04 (VAL-C01, VAL-C06)."""
+    placeholder = _seed_jobs({}, tower_image=postdeploy.PLACEHOLDER_JOB_IMAGE)
+    assert not postdeploy.run(DEPLOY_ENV, arm=placeholder.client(hooklib), sleep=no_sleep, clock=lambda: 0.0)
+    assert placeholder.paths("POST") == []
+    out = capsys.readouterr().out
+    assert "still runs the placeholder image; deploy the seed image first with `azd deploy data-seed`" in out
+
+    failed = _seed_jobs({"tower": ["Failed"], "enclave": ["Succeeded"]})
+    sleeps: list[float] = []
+    assert not postdeploy.run(DEPLOY_ENV, arm=failed.client(hooklib), sleep=sleeps.append, clock=lambda: 0.0)
+    assert sleeps == [1.0], "both executions are terminal at the first poll"
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        "[hook] seed tower: FAILED - execution caj-seed-tower-abc-x1 ended Failed; see Azure portal > rg-demo-tower > "
+        "caj-seed-tower-abc > Execution history > the execution's console logs"
+    ) in out
+    assert out[-1].startswith("[hook] summary: FAILED seeding: tower.")
+    assert "azd hooks run postdeploy --service data-seed" in out[-1]
+
+    rejected = _seed_jobs({"tower": ["Succeeded"]}, enclave_start_status=409)
+    assert not postdeploy.run(DEPLOY_ENV, arm=rejected.client(hooklib), sleep=sleeps.append, clock=lambda: 0.0)
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("[hook] seed enclave: FAILED - POST") and "quota exceeded" in line for line in out)
+    assert "[hook] seed tower: execution caj-seed-tower-abc-x1 Succeeded" in out, "the tower execution is still awaited"
+    assert out[-1].startswith("[hook] summary: FAILED seeding: enclave.")
+
+    elapsed = [0.0]
+
+    def wait(seconds: float) -> None:
+        elapsed[0] += seconds
+
+    slow = _seed_jobs({"tower": ["Running"], "enclave": ["Running"]})
+    assert not postdeploy.run(DEPLOY_ENV, arm=slow.client(hooklib), sleep=wait, clock=lambda: elapsed[0])
+    assert postdeploy.WAIT_TIMEOUT_SECONDS <= elapsed[0] < postdeploy.WAIT_TIMEOUT_SECONDS + 2 * postdeploy.POLL_SECONDS
+    out = capsys.readouterr().out
+    assert "FAILED - execution caj-seed-tower-abc-x1 is still Running after the wait" in out
+    assert "FAILED - execution caj-seed-enclave-abc-y1 is still Running after the wait" in out
+
+    untouched = FakeAzure()
+    assert not postdeploy.run({"AZURE_SUBSCRIPTION_ID": SUBSCRIPTION}, arm=untouched.client(hooklib))
+    assert untouched.requests == []
+    assert "[hook] postdeploy: FAILED - missing azd environment values AZURE_TENANT_ID," in capsys.readouterr().out
+
+
+def test_postdeploy_enclave_template_replaces_only_the_documents(postdeploy: ModuleType, hooklib: ModuleType) -> None:
+    """Covers: SEC-05, SEC-10, DEP-04 (VAL-C06)."""
+    stale = [*ENCLAVE_JOB_ENV, {"name": "SEED_ENCLAVE_DOCUMENTS", "value": "stale"}]
+    job = _job("caj-seed-enclave-abc", "mcr.microsoft.com/k8se/quickstart-jobs:latest", stale)
+    template = postdeploy.enclave_template(job, SEED_IMAGE, "fresh")
+    assert template == {
+        "containers": [
+            {
+                "name": "main",
+                "resources": {"cpu": 0.5, "memory": "1Gi"},
+                "image": SEED_IMAGE,
+                "env": [*ENCLAVE_JOB_ENV, {"name": "SEED_ENCLAVE_DOCUMENTS", "value": "fresh"}],
+            }
+        ]
+    }
+    assert job["properties"]["template"]["containers"][0]["env"] == stale, "the job definition is not modified"
+    with pytest.raises(hooklib.HookError, match="has no container"):
+        postdeploy.enclave_template({"name": "empty", "properties": {}}, SEED_IMAGE, "fresh")
+    with pytest.raises(hooklib.HookError, match="placeholder image"):
+        postdeploy.deployed_image(_job("caj", "", []))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -912,21 +878,19 @@ def test_postdown_never_fails_azd_down(
 
 REQUIRED_PINS = {
     "azure-identity": "1.27.0",
-    "azure-cosmos": "4.17.1",
     "azure-search-documents": "12.0.0",
-    "azure-storage-blob": "12.31.0",
-    "mssql-python": "1.16.0",
     "httpx": "0.28.1",
 }
 DISTRIBUTIONS = {
     "azure.identity": "azure-identity",
-    "azure.cosmos": "azure-cosmos",
     "azure.search.documents": "azure-search-documents",
-    "azure.storage.blob": "azure-storage-blob",
-    "mssql_python": "mssql-python",
     "httpx": "httpx",
 }
-SHARED_PACKAGE = REPO_ROOT / "src" / "shared" / "shipyard_common"
+# First-party packages that hooks may import from the repository (path of the package folder).
+FIRST_PARTY = {
+    "shipyard_common": REPO_ROOT / "src" / "shared" / "shipyard_common",
+    "shipyard_seed": REPO_ROOT / "src" / "data_seed" / "shipyard_seed",
+}
 
 
 def _hook_requirements() -> dict[str, str]:
@@ -950,8 +914,8 @@ def _imports(path: Path, package: str | None = None) -> set[str]:
                 f"{package}.{node.module}" if node.level and node.module else (package if node.level else node.module)
             )
             modules.add(module)
-            if module == "shipyard_common":
-                modules.update(f"shipyard_common.{alias.name}" for alias in node.names)
+            if module in FIRST_PARTY:
+                modules.update(f"{module}.{alias.name}" for alias in node.names)
     return modules
 
 
@@ -969,13 +933,18 @@ def test_hook_requirements_are_pinned_and_cover_every_import() -> None:
         seen.add(path)
         for module in _imports(path, package):
             top = module.split(".")[0]
-            if top == "shipyard_common":
-                shared = SHARED_PACKAGE / (module.split(".")[1] + ".py") if "." in module else None
-                if shared and shared.exists():
-                    pending.append((shared, "shipyard_common"))
+            if top in FIRST_PARTY:
+                source = FIRST_PARTY[top] / (module.split(".")[1] + ".py") if "." in module else None
+                if source and source.exists():
+                    pending.append((source, top))
             elif top not in sys.stdlib_module_names and top not in {"hooklib", "__future__"}:
                 third_party.add(module)
-    assert SHARED_PACKAGE / "store.py" in seen, "postprovision seeds Cosmos DB with shipyard_common.store"
+    seed_package = FIRST_PARTY["shipyard_seed"]
+    assert seed_package / "documents.py" in seen, (
+        "postdeploy encodes the enclave documents with shipyard_seed.documents"
+    )
+    assert seed_package / "job.py" not in seen, "the job's Azure SDK code runs in the job image, not in a hook"
+    assert not any(FIRST_PARTY["shipyard_common"] in path.parents for path in seen), "no hook seeds data itself"
     for module in sorted(third_party):
         distribution = next(
             (d for prefix, d in DISTRIBUTIONS.items() if module == prefix or module.startswith(prefix + ".")), None

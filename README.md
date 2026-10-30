@@ -43,7 +43,7 @@ All data is synthetic. Numbers (days, costs, adherence) come from deterministic 
 
 ### What is deployed
 
-`azd up` creates three resource groups and seven services.
+`azd up` creates three resource groups and eight services.
 
 | Service (`azure.yaml`) | Code | Hosting | Resource group |
 |---|---|---|---|
@@ -54,6 +54,7 @@ All data is synthetic. Numbers (days, costs, adherence) come from deterministic 
 | `commit-api`: Schedule Commit API. Accepts only the planner's delegated token and writes the SQL ledger. | `src/commit_api` | Functions (Flex Consumption) | `rg-<env>-tower` |
 | `design-agent`: Design-Change Impact Agent (L4, read-only, A2A). | `src/design_change_agent` | Container Apps | `rg-<env>-enclave` |
 | `partners`: three mock subcontractor agents over A2A (A Welding, B Painting, C Outfitting). | `src/partners` | Container Apps (own environment) | `rg-<env>-partners` |
+| `data-seed`: seeds Cosmos DB, the SQL ledger and the enclave storage from inside the virtual networks. | `src/data_seed` | Container Apps jobs (tower and enclave) | `rg-<env>-tower`, `rg-<env>-enclave` |
 
 `infra/main.bicep` also provisions:
 
@@ -67,6 +68,7 @@ All data is synthetic. Numbers (days, costs, adherence) come from deterministic 
   - Enclave Blob Storage.
 - **Gateway:** API Management Basic v2 as the A2A gateway, with the work-package allowlist policy.
 - **Platform:** Container Registry, Key Vault, Log Analytics and Application Insights.
+- **Networking:** a tower and an enclave virtual network (not connected). Cosmos DB, Azure SQL, Key Vault and both storage accounts have no public endpoint; the container apps, the function apps and the seeding jobs reach them through private endpoints. This also satisfies tenant policies that enforce private PaaS access (Specification/08-infrastructure.md §3.10).
 - **Identity:**
   - One managed identity per service and agent.
   - The five Entra app registrations, created with the Microsoft Graph Bicep extension.
@@ -78,6 +80,7 @@ Every service uses the shared domain core `src/shared/shipyard_common`.
 - **Azure role:** *Owner* on the subscription, or *Contributor* plus *User Access Administrator*, because the template creates role assignments.
 - **App registrations:** permission to create Entra app registrations. This is the tenant setting *Users can register applications* or the *Application Developer* role. Without it, use `ENTRA_MODE=existing` (below).
 - **Model quota:** quota for `gpt-6.1-sol` and `gpt-6-luna` (`GlobalStandard`) in the target region. The `preprovision` hook checks model availability and quota before any resource is created.
+- **Public IP tagging policies:** the tower and enclave Container Apps environments run in virtual networks and therefore create a public IP for outbound traffic. If an Azure Policy in your tenant adds IP tags to every public IP (for example `FirstPartyUsage=/Unprivileged`), the subscription needs the feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress`, which must be approved after registration. The `preprovision` hook checks this and stops with the exact registration request.
 - **Tools:**
   - [Azure Developer CLI](https://aka.ms/azd) 1.25.0 or later.
   - Python 3.12 or later.
@@ -97,19 +100,19 @@ azd up
 
 1. **`infra/hooks/preprovision.py`** validates the environment and registers the resource providers. It checks model availability and quota, and warns about soft-deleted resources left behind by an earlier `azd down` without `--purge`.
 2. **Provisioning** deploys `infra/main.bicep` at subscription scope.
-3. **`infra/hooks/postprovision.py`** loads the mock data:
-
-   | Target | Source |
-   |---|---|
-   | Cosmos DB | `data/seed` |
-   | Enclave Blob Storage | `data/enclave` |
-   | AI Search index `shipyard-knowledge` | `data/knowledge` |
-   | SQL ledger schema | `data/sql/001_ledger.sql`, plus the database user of the Commit API identity |
-
-   For the SQL step, the hook opens a temporary firewall rule for your public IP. It retries for up to 10 minutes while data-plane role assignments propagate. The hook is idempotent; re-run it with `azd hooks run postprovision`.
+3. **`infra/hooks/postprovision.py`** creates the AI Search index `shipyard-knowledge` from `data/knowledge`. It retries for up to 10 minutes while data-plane role assignments propagate; re-run it with `azd hooks run postprovision`.
 4. **Deployment:**
-   - The five container images build in ACR.
+   - The six container images build in ACR.
    - The two function apps deploy with a remote build. Their `prepackage` hook (`scripts/vendor_shared.py`) vendors `shipyard_common`; for the Commit API it also vendors `data/seed`.
+5. **`infra/hooks/postdeploy.py`** (hook of the `data-seed` service) loads the rest of the mock data. Cosmos DB, SQL and the enclave storage have no public endpoint, so it starts two Container Apps jobs inside the virtual networks and waits for them:
+
+   | Job | Target | Source |
+   |---|---|---|
+   | `caj-seed-tower-<token>` | Cosmos DB | `data/seed` |
+   | `caj-seed-tower-<token>` | SQL ledger schema | `data/sql/001_ledger.sql`, plus the database user of the Commit API identity |
+   | `caj-seed-enclave-<token>` | Enclave Blob Storage | `data/enclave`, passed by the hook to one execution (the files never enter an image) |
+
+   The jobs retry for up to 10 minutes while role assignments propagate. The hook is idempotent; re-run it with `azd hooks run postdeploy --service data-seed`. Like **Reset demo**, every run restores the baseline in Cosmos DB and keeps the ledger rows.
 
 The hook prints the demo URL. You can also get it with `azd env get-value UI_URL`. After a code change, run `azd deploy` (or `azd deploy <service>`).
 
@@ -147,7 +150,7 @@ Set these with `azd env set <NAME> <value>` before `azd up`. To change them late
 azd down --purge --force
 ```
 
-This deletes the three resource groups and purges Key Vault, the Foundry resources and API Management. In `create` mode, the `postdown` hook then deletes and permanently removes the Entra applications. If that fails, the hook prints the manual steps and never blocks teardown.
+This deletes the three resource groups, including the virtual networks, private endpoints and seeding jobs, and purges Key Vault, the Foundry resources and API Management. In `create` mode, the `postdown` hook then deletes and permanently removes the Entra applications. If that fails, the hook prints the manual steps and never blocks teardown.
 
 Approximate fixed costs while deployed are about USD 150/month for API Management Basic v2 and about USD 75/month for AI Search Basic. The other resources are consumption-based or small; Specification/08-infrastructure.md §11 has the details.
 
@@ -159,9 +162,12 @@ Approximate fixed costs while deployed are about USD 150/month for API Managemen
 | The commit fails with `AADSTS65001` (consent required) | `azd env set GRANT_ADMIN_CONSENT true`, then `azd provision`. |
 | The tenant blocks app registrations or custom identifier URIs | `ENTRA_MODE=existing` (see Configuration). |
 | `postprovision` fails with HTTP 403 after the retries | Role assignments are still propagating. Run `azd hooks run postprovision` again. |
+| The `data-seed` postdeploy hook reports a failed execution | Open the job in the portal (*Execution history* shows the console logs). Most often a role assignment took longer than 10 minutes; run `azd hooks run postdeploy --service data-seed` again. |
+| Provisioning fails on the Container Apps environments of an environment created before the private networking | An existing Container Apps environment can't be moved into a virtual network. Run `azd down --purge --force`, then `azd up`. |
 | Warm-up or the first run reports component errors right after `azd up` | The services start before their data-plane role assignments take effect; that can take a few minutes. Wait, then press **Warm up** again. |
 | A hook fails with `ModuleNotFoundError` (for example `azure.identity`) | azd runs the Python hooks with the active virtual environment, if there is one. Run `deactivate` so that azd creates `infra/hooks/hooks_env` from `infra/hooks/requirements.txt`, or install `requirements-dev.txt` into the active environment. |
 | `preprovision` warns about soft-deleted resources | Purge them, or use a new environment name. |
+| `preprovision` fails at `public IP policy`, or a Container Apps environment fails with `SubscriptionNotRegisteredForFeature` (`AllowBringYourOwnPublicIpAddress`) | A policy adds IP tags to public IPs. Register the feature (Azure portal > Subscriptions > Preview features), wait until its state is *Registered* (approval required), then run `azd provision` again; or ask the policy owner for an exemption. |
 
 ### Run locally (no Azure)
 

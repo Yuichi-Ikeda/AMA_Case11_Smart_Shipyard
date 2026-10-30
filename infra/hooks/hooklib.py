@@ -1,14 +1,14 @@
 """Helpers shared by the azd hooks (Specification/08-infrastructure.md §10.2).
 
-The hooks run with azd's Python executor: the working directory is ``infra/hooks`` and the packages of
-``requirements.txt`` are installed into ``infra/hooks/hooks_env``. Everything here is either pure or receives its
-I/O dependencies as arguments, so ``tests/infra`` exercises it offline. Azure SDKs and ``httpx`` are imported lazily.
+The hooks run with azd's Python executor: the working directory is the script's folder ``infra/hooks`` and the
+packages of ``requirements.txt`` are installed into ``infra/hooks/hooks_env``. Everything here is either pure or
+receives its I/O dependencies as arguments, so ``tests/infra`` exercises it offline. Azure SDKs and ``httpx`` are
+imported lazily.
 """
 
 from __future__ import annotations
 
 import base64
-import ipaddress
 import json
 import os
 import re
@@ -21,12 +21,10 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SHARED_SOURCE = REPO_ROOT / "src" / "shared"
+SEED_SOURCE = REPO_ROOT / "src" / "data_seed"
 PARAMETERS_FILE = REPO_ROOT / "infra" / "main.parameters.json"
-SEED_DIR = REPO_ROOT / "data" / "seed"
 ENCLAVE_DIR = REPO_ROOT / "data" / "enclave"
 KNOWLEDGE_FILE = REPO_ROOT / "data" / "knowledge" / "knowledge-documents.json"
-LEDGER_SQL_FILE = REPO_ROOT / "data" / "sql" / "001_ledger.sql"
 
 ARM_ENDPOINT = "https://management.azure.com"
 ARM_SCOPE = "https://management.azure.com/.default"
@@ -42,6 +40,7 @@ RESOURCE_PROVIDERS: tuple[str, ...] = (
     "Microsoft.Insights",
     "Microsoft.KeyVault",
     "Microsoft.ManagedIdentity",
+    "Microsoft.Network",
     "Microsoft.OperationalInsights",
     "Microsoft.Search",
     "Microsoft.Sql",
@@ -91,9 +90,9 @@ def log(step: str, result: str) -> None:
     print(f"[hook] {step}: {result}", flush=True)
 
 
-def use_shared_code() -> None:
-    """Make ``shipyard_common`` importable from ``<repo>/src/shared``."""
-    path = str(SHARED_SOURCE)
+def use_seed_code() -> None:
+    """Make ``shipyard_seed`` (``src/data_seed``) importable; the hooks use its standard-library helpers only."""
+    path = str(SEED_SOURCE)
     if path not in sys.path:
         sys.path.insert(0, path)
 
@@ -323,8 +322,6 @@ class RestClient:
 # Retry while data-plane role assignments propagate
 # ---------------------------------------------------------------------------------------------------------------------
 
-_SQL_FIREWALL_ERROR = re.compile(r"Client with IP address '(?P<ip>[0-9a-fA-F.:]+)' is not allowed", re.IGNORECASE)
-
 
 def status_code_of(error: BaseException) -> int | None:
     status = getattr(error, "status_code", None)
@@ -333,26 +330,9 @@ def status_code_of(error: BaseException) -> int | None:
     return status if isinstance(status, int) else None
 
 
-def is_sql_firewall_error(error: BaseException) -> bool:
-    text = str(error)
-    return "40615" in text or _SQL_FIREWALL_ERROR.search(text) is not None
-
-
-def blocked_client_ip(error: BaseException) -> str | None:
-    """The client IP reported by SQL error 40615 (may differ from the HTTP egress IP behind a proxy)."""
-    match = _SQL_FIREWALL_ERROR.search(str(error))
-    return match.group("ip") if match else None
-
-
 def is_retryable(error: BaseException) -> bool:
-    """HTTP 403 (role assignment not yet effective), a SQL firewall rule not yet effective, or a database warming up."""
-    text = str(error)
-    return (
-        status_code_of(error) == 403
-        or is_sql_firewall_error(error)
-        or "40613" in text
-        or "is not currently available" in text
-    )
+    """HTTP 403: a data-plane role assignment is not effective yet."""
+    return status_code_of(error) == 403
 
 
 def short_error(error: BaseException, limit: int = 160) -> str:
@@ -405,98 +385,7 @@ def retry[T](
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Azure SQL ledger
-# ---------------------------------------------------------------------------------------------------------------------
-
-
-def sql_sid_literal(client_id: str) -> str:
-    """SID of an Entra service principal: the client ID as ``CAST(<uniqueidentifier> AS VARBINARY(16))``."""
-    return "0x" + uuid.UUID(client_id).bytes_le.hex().upper()
-
-
-def firewall_rule_name(ip: str) -> str:
-    """``azd-hook-<ip with dashes>`` (Azure SQL firewall rules are IPv4 only)."""
-    try:
-        address = ipaddress.ip_address(ip.strip())
-    except ValueError as error:
-        raise HookError(f"not an IP address: {ip!r}") from error
-    if address.version != 4:
-        raise HookError(f"Azure SQL firewall rules need an IPv4 address, got {address}")
-    return "azd-hook-" + str(address).replace(".", "-")
-
-
-def sql_connection_string(server: str, database: str) -> str:
-    return f"Server=tcp:{server},1433;Database={database};Encrypt=yes;TrustServerCertificate=no"
-
-
-_GO_LINE = re.compile(r"^\s*GO\s*(--.*)?$", re.IGNORECASE)
-
-
-def _has_statement(lines: list[str]) -> bool:
-    return any(line.strip() and not line.strip().startswith("--") for line in lines)
-
-
-def split_sql_batches(script: str) -> list[str]:
-    """Split a T-SQL script on lines that contain only ``GO`` (as sqlcmd does); drop comment-only batches."""
-    batches: list[str] = []
-    current: list[str] = []
-    for line in script.splitlines():
-        if _GO_LINE.match(line):
-            if _has_statement(current):
-                batches.append("\n".join(current).strip())
-            current = []
-        else:
-            current.append(line)
-    if _has_statement(current):
-        batches.append("\n".join(current).strip())
-    return batches
-
-
-# Parameters: identity name, SID literal ("0x" + 32 hex digits). The SID is validated by CONVERT and QUOTENAME
-# quotes the name, so the dynamic SQL cannot be injected. A user with a stale SID (identity re-created) is replaced.
-COMMIT_API_USER_SQL = """
-SET NOCOUNT ON;
-DECLARE @name sysname = ?;
-DECLARE @sid varbinary(85) = CONVERT(varbinary(85), ?, 1);
-DECLARE @current varbinary(85) = (SELECT sid FROM sys.database_principals WHERE name = @name);
-DECLARE @action nvarchar(16) = N'unchanged';
-DECLARE @statement nvarchar(max);
-IF @current IS NOT NULL AND @current <> @sid
-BEGIN
-    SET @statement = N'DROP USER ' + QUOTENAME(@name);
-    EXEC (@statement);
-    SET @current = NULL;
-    SET @action = N'recreated';
-END;
-IF @current IS NULL
-BEGIN
-    SET @statement = N'CREATE USER ' + QUOTENAME(@name) + N' WITH SID = ' + CONVERT(nvarchar(200), @sid, 1)
-        + N', TYPE = E';
-    EXEC (@statement);
-    IF @action = N'unchanged' SET @action = N'created';
-END;
-SET @statement = N'GRANT SELECT, INSERT ON ledger.ScheduleLedger TO ' + QUOTENAME(@name);
-EXEC (@statement);
-SELECT @action;
-""".strip()
-
-LEDGER_STATUS_SQL = """
-SELECT t.ledger_type_desc, (SELECT COUNT_BIG(*) FROM ledger.ScheduleLedger)
-FROM sys.tables AS t
-WHERE t.object_id = OBJECT_ID(N'ledger.ScheduleLedger');
-""".strip()
-
-_IDENTITY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$")
-
-
-def validate_identity_name(name: str) -> str:
-    if not _IDENTITY_NAME.fullmatch(name or ""):
-        raise HookError(f"COMMIT_API_IDENTITY_NAME {name!r} is not a managed identity name")
-    return name
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# Enclave storage and AI Search
+# Enclave documents (read by the postdeploy hook) and AI Search
 # ---------------------------------------------------------------------------------------------------------------------
 
 _CONTENT_TYPES = {".json": "application/json", ".md": "text/markdown; charset=utf-8", ".txt": "text/plain"}
@@ -784,14 +673,12 @@ def existing_mode_checklist(env: Mapping[str, str]) -> list[str]:
 
 
 def deployer_roles(principal_type: str, entra_mode: str) -> list[str]:
-    """Roles of the deployer granted by main.bicep (08 §4)."""
+    """Roles of the deployer granted by main.bicep (08 §4). The deployer has no data-plane role on Cosmos DB, SQL or
+    the enclave storage: they have no public endpoint, and the seeding jobs use their own identities (08 §3.11)."""
     roles = [
         "AcrPush on the container registry",
-        "Cosmos DB Built-in Data Contributor on database shipyard",
         "Search Index Data Contributor and Search Service Contributor on the search service",
         "Cognitive Services OpenAI User and Azure AI User on the tower Foundry resource",
-        "Storage Blob Data Contributor on the enclave storage account",
-        "Microsoft Entra administrator of the SQL server",
     ]
     if principal_type == "User" and entra_mode == "create":
         roles.append("app roles Planner and SafetyOfficer on shipyard-ui and shipyard-api")
@@ -800,6 +687,120 @@ def deployer_roles(principal_type: str, entra_mode: str) -> list[str]:
 
 def unique_names(value: str | None) -> list[str]:
     return [name.strip() for name in (value or "").split(",") if name.strip()]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# preprovision: Azure Policy that tags public IPs (08 §3.10)
+# ---------------------------------------------------------------------------------------------------------------------
+
+# Container Apps environments in a virtual network create a public IP for outbound traffic in a managed resource group.
+# An IP tag on a public IP (for example FirstPartyUsage=/Unprivileged, appended by tenant policy) needs this feature.
+PUBLIC_IP_TAG_FEATURE = "Microsoft.Network/AllowBringYourOwnPublicIpAddress"
+
+
+def feature_path(subscription_id: str, feature: str = PUBLIC_IP_TAG_FEATURE) -> str:
+    """ARM path of a subscription feature ``<namespace>/<name>``."""
+    namespace, name = feature.split("/", 1)
+    return f"/subscriptions/{subscription_id}/providers/Microsoft.Features/providers/{namespace}/features/{name}"
+
+
+_PARAMETER_REFERENCE = re.compile(r"^\[parameters\('(?P<name>[^']+)'\)\]$")
+
+
+@dataclass(frozen=True)
+class PublicIpTagPolicy:
+    assignment: str
+    definition: str
+    ip_tags: str
+
+
+def _resolve_parameter(value: Any, values: Mapping[str, Any], defaults: Mapping[str, Any]) -> Any:
+    """``[parameters('x')]`` resolved against the given values, then the defaults; other values unchanged."""
+    match = _PARAMETER_REFERENCE.match(value) if isinstance(value, str) else None
+    if not match:
+        return value
+    name = match["name"]
+    return values[name] if values.get(name) is not None else defaults.get(name)
+
+
+def _parameter_values(parameters: Mapping[str, Any] | None, key: str) -> dict[str, Any]:
+    return {name: (entry or {}).get(key) for name, entry in (parameters or {}).items()}
+
+
+def public_ip_tag_change(rule: Mapping[str, Any]) -> str | None:
+    """``<ipTagType>=<tag>`` when a policy rule appends or modifies the IP tags of public IP addresses."""
+    if "microsoft.network/publicipaddresses" not in json.dumps(rule.get("if") or {}).lower():
+        return None
+    details = (rule.get("then") or {}).get("details")
+    entries = details if isinstance(details, list) else (details or {}).get("operations") or []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("field", "")).lower().startswith("microsoft.network/publicipaddresses/iptags"):
+            value = entry.get("value")
+            tags = [
+                f"{item.get('ipTagType')}={item.get('tag')}"
+                for item in (value if isinstance(value, list) else [value])
+                if isinstance(item, Mapping)
+            ]
+            return ", ".join(tags) or "ipTags"
+    return None
+
+
+def public_ip_tag_policies(
+    assignments: Iterable[Mapping[str, Any]],
+    custom_definitions: Iterable[Mapping[str, Any]],
+    get_set_definition: Callable[[str], Mapping[str, Any]],
+) -> list[PublicIpTagPolicy]:
+    """Enforced assignments of custom policies whose effect appends or modifies the IP tags of new public IPs."""
+    candidates = {
+        str(definition.get("id", "")).lower(): (definition, tags)
+        for definition in custom_definitions
+        if (tags := public_ip_tag_change((definition.get("properties") or {}).get("policyRule") or {}))
+    }
+    found: list[PublicIpTagPolicy] = []
+    if not candidates:
+        return found
+    for assignment in assignments:
+        properties = assignment.get("properties") or {}
+        if str(properties.get("enforcementMode") or "Default").lower() != "default":
+            continue
+        assigned = _parameter_values(properties.get("parameters"), "value")
+        definition_id = str(properties.get("policyDefinitionId", ""))
+        if "/policysetdefinitions/" in definition_id.lower():
+            policy_set = get_set_definition(definition_id).get("properties") or {}
+            set_defaults = _parameter_values(policy_set.get("parameters"), "defaultValue")
+            members = [
+                (
+                    str(reference.get("policyDefinitionId", "")),
+                    {
+                        name: _resolve_parameter(value, assigned, set_defaults)
+                        for name, value in _parameter_values(reference.get("parameters"), "value").items()
+                    },
+                )
+                for reference in policy_set.get("policyDefinitions") or []
+            ]
+        else:
+            members = [(definition_id, assigned)]
+        for member_id, values in members:
+            candidate = candidates.get(member_id.lower())
+            if not candidate:
+                continue
+            definition, tags = candidate
+            definition_properties = definition.get("properties") or {}
+            defaults = _parameter_values(definition_properties.get("parameters"), "defaultValue")
+            effect = _resolve_parameter(
+                ((definition_properties.get("policyRule") or {}).get("then") or {}).get("effect"), values, defaults
+            )
+            if str(effect or "").lower() in ("append", "modify"):
+                found.append(
+                    PublicIpTagPolicy(
+                        str(properties.get("displayName") or assignment.get("name") or "?"),
+                        str(definition_properties.get("displayName") or member_id.rsplit("/", 1)[-1]),
+                        tags,
+                    )
+                )
+    return found
 
 
 def graph_application_url(unique_name: str) -> str:

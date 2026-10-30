@@ -105,6 +105,9 @@ param designAgentExists bool = false
 @description('True when ca-partners exists (azd image upsert).')
 param partnersExists bool = false
 
+@description('True when caj-seed-tower exists (azd image upsert).')
+param dataSeedExists bool = false
+
 // ---------------------------------------------------------------------------------------------
 // Naming and tags (08 §2.2, §2.3)
 // ---------------------------------------------------------------------------------------------
@@ -118,11 +121,20 @@ var towerResourceGroupName = 'rg-${environmentName}-tower'
 var enclaveResourceGroupName = 'rg-${environmentName}-enclave'
 var partnersResourceGroupName = 'rg-${environmentName}-partners'
 var createEntra = entraMode == 'create'
-var sqlAdministratorLogin = empty(deployer().userPrincipalName) ? 'azd-deployer' : deployer().userPrincipalName
 
 var uiAppName = 'ca-ui-${resourceToken}'
 var orchestratorAppName = 'ca-orchestrator-${resourceToken}'
 var solverAppName = 'ca-solver-${resourceToken}'
+
+// Private DNS zones of the tower private endpoints (08 §3.10).
+var privateDnsZoneNames = {
+  blob: 'privatelink.blob.${environment().suffixes.storage}'
+  cosmos: 'privatelink.documents.azure.com'
+  queue: 'privatelink.queue.${environment().suffixes.storage}'
+  sql: 'privatelink${environment().suffixes.sqlServerHostname}'
+  table: 'privatelink.table.${environment().suffixes.storage}'
+  vault: 'privatelink.vaultcore.azure.net'
+}
 
 resource towerRg 'Microsoft.Resources/resourceGroups@2024-11-01' = {
   name: towerResourceGroupName
@@ -158,6 +170,28 @@ module identities 'modules/identity/identities.bicep' = {
 
 var ids = identities.outputs.identities
 
+// Tower network (08 §3.10, SEC-10): the Container Apps environment and the function apps reach the data services
+// only through private endpoints.
+module towerNetwork 'modules/shared/virtual-network.bicep' = {
+  name: 'tower-network'
+  scope: towerRg
+  params: {
+    location: location
+    tags: tags
+    name: 'vnet-tower-${resourceToken}'
+    addressPrefix: '10.10.0.0/16'
+    subnets: [
+      { name: 'snet-apps', addressPrefix: '10.10.0.0/23', delegation: 'Microsoft.App/environments' }
+      { name: 'snet-functions', addressPrefix: '10.10.2.0/26', delegation: 'Microsoft.App/environments' }
+      { name: 'snet-private-endpoints', addressPrefix: '10.10.3.0/26' }
+    ]
+    privateDnsZoneNames: map(items(privateDnsZoneNames), zone => zone.value)
+  }
+}
+
+var subnetIds = towerNetwork.outputs.subnetIds
+var privateDnsZoneIds = towerNetwork.outputs.privateDnsZoneIds
+
 module monitoring 'modules/tower/monitoring.bicep' = {
   name: 'monitoring'
   scope: towerRg
@@ -179,6 +213,7 @@ module registry 'modules/tower/registry.bicep' = {
       ids.ui.principalId
       ids.orchestrator.principalId
       ids.solver.principalId
+      ids['seed-tower'].principalId
     ]
     principalId: principalId
     principalType: principalType
@@ -193,6 +228,8 @@ module keyVault 'modules/tower/keyvault.bicep' = {
     resourceToken: resourceToken
     tags: tags
     negotiationPrincipalId: ids['agent-negotiation'].principalId
+    privateEndpointSubnetId: subnetIds['snet-private-endpoints']
+    privateDnsZoneId: privateDnsZoneIds[privateDnsZoneNames.vault]
   }
 }
 
@@ -206,7 +243,9 @@ module cosmos 'modules/tower/cosmos.bicep' = {
     orchestratorPrincipalId: ids.orchestrator.principalId
     commitApiPrincipalId: ids['commit-api'].principalId
     yardToolsPrincipalId: ids['yard-tools'].principalId
-    principalId: principalId
+    seedPrincipalId: ids['seed-tower'].principalId
+    privateEndpointSubnetId: subnetIds['snet-private-endpoints']
+    privateDnsZoneId: privateDnsZoneIds[privateDnsZoneNames.cosmos]
   }
 }
 
@@ -217,9 +256,9 @@ module sql 'modules/tower/sql.bicep' = {
     location: location
     resourceToken: resourceToken
     tags: tags
-    principalId: principalId
-    principalType: principalType
-    administratorLogin: sqlAdministratorLogin
+    administrator: ids['seed-tower']
+    privateEndpointSubnetId: subnetIds['snet-private-endpoints']
+    privateDnsZoneId: privateDnsZoneIds[privateDnsZoneNames.sql]
   }
 }
 
@@ -276,6 +315,7 @@ module towerEnv 'modules/shared/container-env.bicep' = {
     name: 'cae-tower-${resourceToken}'
     logAnalyticsWorkspaceName: monitoring.outputs.workspaceName
     logAnalyticsResourceGroupName: towerRg.name
+    infrastructureSubnetId: subnetIds['snet-apps']
   }
 }
 
@@ -344,8 +384,6 @@ module enclave 'modules/enclave/enclave.bicep' = {
     smallModelVersion: smallModelVersion
     enclaveModelCapacity: enclaveModelCapacity
     modelSkuName: modelSkuName
-    principalId: principalId
-    principalType: principalType
   }
 }
 
@@ -399,6 +437,12 @@ module functionStorage 'modules/tower/function-storage.bicep' = {
       ids['yard-tools'].principalId
       ids['commit-api'].principalId
     ]
+    privateEndpointSubnetId: subnetIds['snet-private-endpoints']
+    privateDnsZoneIds: {
+      blob: privateDnsZoneIds[privateDnsZoneNames.blob]
+      queue: privateDnsZoneIds[privateDnsZoneNames.queue]
+      table: privateDnsZoneIds[privateDnsZoneNames.table]
+    }
   }
 }
 
@@ -415,6 +459,7 @@ module yardTools 'modules/tower/function-app.bicep' = {
     storageAccountName: functionStorage.outputs.name
     deploymentContainerName: 'deploy-yard-tools'
     appInsightsConnectionString: monitoring.outputs.appInsightsConnectionString
+    virtualNetworkSubnetId: subnetIds['snet-functions']
     appSettings: {
       DATA_BACKEND: 'azure'
       COSMOS_ENDPOINT: cosmos.outputs.endpoint
@@ -449,6 +494,7 @@ module commitApi 'modules/tower/function-app.bicep' = {
     storageAccountName: functionStorage.outputs.name
     deploymentContainerName: 'deploy-commit-api'
     appInsightsConnectionString: monitoring.outputs.appInsightsConnectionString
+    virtualNetworkSubnetId: subnetIds['snet-functions']
     appSettings: {
       AUTH_MODE: 'entra'
       DATA_BACKEND: 'azure'
@@ -586,6 +632,38 @@ module solver 'modules/shared/container-app.bicep' = {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tower: data seeding job (08 §3.11). azd deploys the data-seed image to it; its postdeploy hook starts it and the
+// enclave seeding job, which reach Cosmos DB, SQL and the enclave storage through their private endpoints.
+// ---------------------------------------------------------------------------------------------
+
+module dataSeed 'modules/shared/container-job.bicep' = {
+  name: 'seed-tower-job'
+  scope: towerRg
+  params: {
+    location: location
+    tags: tags
+    name: 'caj-seed-tower-${resourceToken}'
+    serviceName: 'data-seed'
+    environmentId: towerEnv.outputs.id
+    exists: dataSeedExists
+    registryServer: registry.outputs.loginServer
+    identity: ids['seed-tower']
+    env: [
+      { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: monitoring.outputs.appInsightsConnectionString }
+      { name: 'AZURE_TENANT_ID', value: tenant().tenantId }
+      { name: 'AZURE_CLIENT_ID', value: ids['seed-tower'].clientId }
+      { name: 'SEED_TARGET', value: 'tower' }
+      { name: 'COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
+      { name: 'COSMOS_DATABASE', value: cosmos.outputs.databaseName }
+      { name: 'SQL_SERVER', value: sql.outputs.serverFqdn }
+      { name: 'SQL_DATABASE', value: sql.outputs.databaseName }
+      { name: 'COMMIT_API_IDENTITY_NAME', value: ids['commit-api'].name }
+      { name: 'COMMIT_API_CLIENT_ID', value: ids['commit-api'].clientId }
+    ]
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Outputs (08 §9): azd writes them to .azure/<env>/.env for services, hooks and scripts.
 // ---------------------------------------------------------------------------------------------
 
@@ -614,6 +692,8 @@ output SQL_DATABASE string = sql.outputs.databaseName
 output ENCLAVE_BLOB_ENDPOINT string = enclave.outputs.blobEndpoint
 output ENCLAVE_STORAGE_NAME string = enclave.outputs.storageName
 output KEY_VAULT_URI string = keyVault.outputs.uri
+output SEED_TOWER_JOB_NAME string = dataSeed.outputs.name
+output SEED_ENCLAVE_JOB_NAME string = enclave.outputs.seedJobName
 
 output AZURE_OPENAI_ENDPOINT string = foundry.outputs.openAiEndpoint
 output CONTENT_SAFETY_ENDPOINT string = foundry.outputs.contentSafetyEndpoint
