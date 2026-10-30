@@ -169,7 +169,9 @@ def setup_sql_ledger(
             cursor = connection.cursor()
             for batch in batches:
                 cursor.execute(batch, use_prepare=False)
-            cursor.execute(ledger.COMMIT_API_USER_SQL, identity_name, sid, use_prepare=False)
+            # mssql-python runs a parameterized statement only through SQLPrepare: use_prepare=False raises
+            # "Cannot execute unprepared statement". Statements without parameters always use SQLExecDirect.
+            cursor.execute(ledger.COMMIT_API_USER_SQL, identity_name, sid)
             user_action = _first_value(cursor) or "granted"
             cursor.execute(ledger.LEDGER_STATUS_SQL, use_prepare=False)
             return user_action, cursor.fetchone()

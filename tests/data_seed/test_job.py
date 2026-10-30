@@ -100,6 +100,9 @@ class FakeCursor:
 
     def execute(self, operation: str, *parameters: Any, use_prepare: bool = True) -> FakeCursor:
         self.connection.executed.append((operation, parameters, use_prepare))
+        if parameters and not use_prepare:
+            # As mssql-python 1.16 (ddbc_bindings): parameters are bound only to a prepared statement.
+            raise RuntimeError("Cannot execute unprepared statement")
         if self.connection.fail_on and self.connection.fail_on in operation:
             raise RuntimeError(self.connection.error)
         self.row = self.connection.rows.get(operation)
@@ -155,7 +158,7 @@ def test_setup_sql_ledger_applies_the_ddl_and_grants_the_commit_api() -> None:
     assert connection.closed
     batches = ledger.split_sql_batches((REPO_ROOT / "data" / "sql" / "001_ledger.sql").read_text(encoding="utf-8"))
     assert connection.executed == [(batch, (), False) for batch in batches] + [
-        (ledger.COMMIT_API_USER_SQL, ("id-commit-api-abc", "0x67452301AB89EFCD0123456789ABCDEF"), False),
+        (ledger.COMMIT_API_USER_SQL, ("id-commit-api-abc", "0x67452301AB89EFCD0123456789ABCDEF"), True),
         (ledger.LEDGER_STATUS_SQL, (), False),
     ]
 

@@ -11,6 +11,11 @@ from typing import Any
 
 from .config import get_settings
 
+try:
+    from opentelemetry.sdk.trace import SpanProcessor
+except ImportError:  # the telemetry extra is optional; configure() then disables export
+    SpanProcessor = object  # type: ignore[assignment,misc]
+
 RUN_ID_ATTRIBUTE = "shipyard.run_id"
 _configured = False
 log = logging.getLogger("shipyard.telemetry")
@@ -44,8 +49,12 @@ def configure(service_name: str) -> None:
         log.warning("azure-monitor-opentelemetry is not installed; telemetry export is disabled")
 
 
-class RunIdSpanProcessor:
-    """Copies the ``shipyard.run_id`` baggage entry to every span started in the context."""
+class RunIdSpanProcessor(SpanProcessor):
+    """Copies the ``shipyard.run_id`` baggage entry to every span started in the context.
+
+    Subclasses the SDK's ``SpanProcessor``: the SDK also calls private hooks such as ``_on_ending`` on every span
+    processor when a span ends, and only the base class provides them.
+    """
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         from opentelemetry import baggage
