@@ -1,0 +1,4 @@
+# Direct dependencies of the demo-video toolkit. Pin them into requirements.txt with:
+#   uv pip compile .github/demo-video/requirements.in --python 3.13 --no-header -o .github/demo-video/requirements.txt
+edge-tts>=7.3
+playwright>=1.64

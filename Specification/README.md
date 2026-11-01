@@ -44,5 +44,6 @@ The `.github` folder contains the assets that let GitHub Copilot (or a human) im
 | Custom agents | `.github/agents/*.agent.md` | `spec-architect`, `infra-engineer`, `agent-developer`, `platform-developer`, `validator` |
 | Skills | `.github/skills/*/SKILL.md` + scripts | Validate Bicep, run tests, seed data, run the local demo, deploy with azd, check traceability |
 | CI | `.github/workflows/ci.yml` | Lint, Bicep build, unit/integration tests, traceability |
+| Demo video | `.github/demo-video/`, `.github/skills/narrated-demo-video/SKILL.md`, `.github/agents/demo-video-producer.agent.md` | Record the storyline of [01 §2](01-overview-and-scope.md#2-demo-storyline-two-minute-timeline) against a deployment as a narrated video (English voice-over, captions, chapters) |
 
 See [13-implementation-plan.md](13-implementation-plan.md) for which agent owns which phase.

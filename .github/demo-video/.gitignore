@@ -1,0 +1,9 @@
+# Downloaded tools (uv, ffmpeg), the Python environment and every generated file stay local.
+tools/
+.venv/
+work/
+output/
+# Browser profiles hold sign-in cookies. The kit keeps them in %LOCALAPPDATA%\demo-video-kit\profiles;
+# never copy one into the repository.
+.auth/
+*-profile/

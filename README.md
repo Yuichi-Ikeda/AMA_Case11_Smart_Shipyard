@@ -24,6 +24,7 @@ Production-planning agents keep a living yard schedule across docks, blocks and 
 | `azure.yaml`, `infra/` | azd template: Bicep infrastructure and the hooks that load the mock data |
 | `src/`, `data/` | Python services and agents; synthetic mock data |
 | `evals/`, `scripts/`, `tests/`, `.github/workflows/ci.yml` | Evaluations, local runner, rehearsal, tests and CI |
+| `.github/demo-video/`, `.github/skills/narrated-demo-video/`, `.github/agents/demo-video-producer.agent.md` | Toolkit, Copilot skill and custom agent that record the narrated demo video |
 
 Open the `.drawio` files with draw.io Desktop, the Draw.io Integration extension for Visual Studio Code, or app.diagrams.net.
 
@@ -236,6 +237,15 @@ SHIPYARD_E2E=1 SHIPYARD_BASE_URL="$(azd env get-value UI_URL)" python -m pytest 
 ```
 
 The `--price` values are USD per million input/output tokens of each model deployment. They can also come from `SHIPYARD_TOKEN_PRICES`.
+
+### Narrated demo video
+
+`.github/demo-video` records the whole storyline against the deployment as a 1080p MP4 with English narration, captions, chapters and a contact sheet (Windows, Microsoft Edge). Sign in once with an Edge profile whose account holds the `Planner` and `SafetyOfficer` roles, then record. Before recording it warms up and resets the demo, and afterwards it resets the demo again. Details: [`.github/demo-video/README.md`](.github/demo-video/README.md); the `narrated-demo-video` skill and the *Demo Video Producer* agent drive the same workflow from Copilot.
+
+```powershell
+.\.github\demo-video\make-video.ps1 -Login -EdgeProfile <edge-profile-name> -Url "$(azd env get-value UI_URL)"
+.\.github\demo-video\make-video.ps1          # writes .github/demo-video/output/smart-shipyard-demo.mp4
+```
 
 ## 1. Scenario at a glance
 
