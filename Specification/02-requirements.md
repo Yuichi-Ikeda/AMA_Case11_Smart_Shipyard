@@ -53,17 +53,18 @@ Priority: **M** = must (demo fails without it), **S** = should, **C** = could.
 | SEC-02 | M | One identity per agent, with least privilege. Agents have read-only data access. Only the Orchestrator identity may write to `proposals`. No agent identity can write schedules, the ledger or permits. | VAL-S01, VAL-C02 |
 | SEC-03 | M | The Commit API accepts only **delegated** user tokens with scope `Schedule.Commit` and app role `Planner` (correct issuer and audience, not expired). App-only tokens are rejected with 403; missing/invalid tokens with 401. | VAL-U09, VAL-C02 |
 | SEC-04 | S | The PTW issue endpoint accepts only delegated tokens with scope `Permit.Issue` and app role `SafetyOfficer`. | VAL-U09, VAL-C02 |
-| SEC-05 | M | Enclave boundary: only the Design-Change Impact Agent identity (and the deployer, for seeding) can read the enclave storage. The agent uses only the enclave model deployment. Its A2A output is validated against the impact-delta schema with `extra="forbid"`. | VAL-U01, VAL-U13 |
+| SEC-05 | M | Enclave boundary: only the Design-Change Impact Agent identity (and the enclave seeding job identity, for seeding) can read the enclave storage. The agent uses only the enclave model deployment. Its A2A output is validated against the impact-delta schema with `extra="forbid"`. | VAL-U01, VAL-U13 |
 | SEC-06 | M | Partner boundary: only allow-listed work-package fields leave through API Management. A request with any other field is rejected by APIM policy (400). Each partner has its own product and subscription key. Partner backends accept only API Management (Easy Auth, APIM managed identity). | VAL-U03, VAL-C02 |
 | SEC-07 | M | Prompt-injection defence: screened partner text is treated as data, flagged text is quarantined, and model deployments use a guardrail (RAI) policy with jailbreak and indirect-attack filters. | VAL-U04, VAL-C02 |
 | SEC-08 | M | Yard tools exposed over MCP are read-only, and the MCP endpoint requires authentication. | VAL-U14, VAL-C02 |
 | SEC-09 | M | The solver and (when on Container Apps) the Orchestrator have internal-only ingress. The Design-Change Impact Agent accepts only tokens issued to the Orchestrator identity. | VAL-C02 |
+| SEC-10 | M | Private data plane: Cosmos DB, Azure SQL, Key Vault and the storage accounts have no open public network access. The function apps reach them through private endpoints in the tower virtual network; all other access goes through network security perimeters in enforced mode that admit only managed identities of the subscription, with separate perimeters for the tower and the enclave. No SQL firewall rule and no public IP address exist; the seeding jobs seed the data with their own identities and the deployer has no data-plane access to these services. | VAL-S01, VAL-C02 |
 
 ## 4. Data requirements
 
 | ID | Pri | Requirement | Validated by |
 |---|---|---|---|
-| DATA-01 | M | Synthetic seed data in `data/` is loaded by the `postprovision` hook into Cosmos DB, enclave Blob Storage and AI Search; the SQL ledger schema and database users are created idempotently. | VAL-C01, VAL-I03 |
+| DATA-01 | M | Synthetic seed data in `data/` is loaded idempotently by `azd up`: the `postprovision` hook loads AI Search; the data seeding jobs, which the `data-seed` postdeploy hook starts, load Cosmos DB and enclave Blob Storage and create the SQL ledger schema and database users. | VAL-C01, VAL-I03 |
 | DATA-02 | M | Reset restores the baseline schedule and permits and keeps all ledger rows and proposals. | VAL-U11 |
 | DATA-03 | M | The ledger table is an append-only SQL ledger table. Rows are keyed by `RunId`, carry the approver identity and `TraceId`, and include a SHA-256 hash of the canonical payload. | VAL-U10, VAL-C08 |
 | DATA-04 | M | The welder roster contains only pseudonymised IDs (`W-0xx`), certifications and availability — no names or personal data. | VAL-U05 |

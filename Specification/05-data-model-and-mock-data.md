@@ -17,7 +17,7 @@ Source of truth: `store.CONTAINERS` (mirrored in `infra/modules/tower/cosmos.bic
 
 | Container | Partition key | Documents | Seed count | Written by (Azure) | Read by |
 |---|---|---|---|---|---|
-| `hulls` | `/hullId` | `Hull` | 6 | Commit API (status, schedule version), postprovision seeding | Yard tools (agents and UI through MCP), Commit API |
+| `hulls` | `/hullId` | `Hull` | 6 | Commit API (status, schedule version), seeding job | Yard tools (agents and UI through MCP), Commit API |
 | `docks` | `/dockId` | `Dock` with bookings | 4 | Seeding / reset | Yard tools |
 | `blocks` | `/hullId` | Block (`blockId`, `zone`, `weightT`, `activityId`, `status`) | 10 | Seeding / reset | Yard tools |
 | `activities` | `/hullId` | `Activity` | 12 | Commit API (applies an approved option) | Yard tools, Commit API |
@@ -76,7 +76,7 @@ Every `ActivityEvent` is persisted with `id = "<runId>:evt:<seq:04d>"` and `docT
 
 ## 3. Ledger (Azure SQL)
 
-DDL (`data/sql/001_ledger.sql`, idempotent, executed by the postprovision hook):
+DDL (`data/sql/001_ledger.sql`, idempotent, executed by the tower seeding job, [08 §3.11](08-infrastructure.md#311-data-seeding-jobs)):
 
 ```sql
 IF SCHEMA_ID(N'ledger') IS NULL EXEC(N'CREATE SCHEMA ledger');
@@ -112,9 +112,9 @@ END
   - `PROPOSAL`: the selected option (or all option IDs for a rejection). The actor is the agent `orchestrator` (`ActorType = "agent"`, `ActorId` = Orchestrator client ID).
   - `APPROVAL` / `REJECTION`: decision, comment and approver. The actor is the user (`oid`, `name`).
   - `COMMIT`: schedule version, changed activities and hull status. The actor is the user (the commit is made on the user's behalf).
-- Database principals (created by the postprovision hook from client IDs, no Directory Readers role needed):
+- Database principals (created by the tower seeding job from client IDs, no Directory Readers role needed):
   - `id-commit-api`: `SELECT, INSERT` on `ledger.ScheduleLedger`.
-  - Deployer: Entra admin.
+  - `id-seed-tower` (identity of the tower seeding job): Microsoft Entra administrator of the server. The deployer has no access: the server's network security perimeter admits only managed identities of the subscription (SEC-10).
 - Local mode: SQLite with the same columns and `BEFORE UPDATE` / `BEFORE DELETE` triggers that `RAISE(ABORT, ...)`. `ledgerTransactionId` is a local counter.
 
 ## 4. Knowledge index (Azure AI Search)
@@ -143,7 +143,7 @@ A semantic configuration `default` (title = `title`, content = `content`) is cre
 | `reference/work-type-map.json` | `workType` → `activityId`, `productivityPerDay`, `unit`, `dockNeed` (local file: `data/enclave/work-type-map.json`) |
 | `impact-summaries/<changeOrderId>/<yyyyMMddTHHmmssZ>.md` | Written by the Design-Change Impact Agent: the human-readable enclave change summary (07 §3). Empty at deployment; never leaves the enclave. Locally: `.local/state/enclave/impact-summaries/`. |
 
-The blob layout mirrors `data/enclave/`: the first path segment is the blob container. A change order's `designExtracts[]` entries (for example `design-extracts/DX-117-01.json`) are `<container>/<blob>` references.
+The blob layout mirrors `data/enclave/` (except `work-type-map.json`, which goes to `reference/`): the first path segment is the blob container. A change order's `designExtracts[]` entries (for example `design-extracts/DX-117-01.json`) are `<container>/<blob>` references.
 
 Impact derivation (`impact.derive_delta`, deterministic): for each activity, `durationDeltaDays = ceil(Σ quantity / productivityPerDay)`. The enclave agent may use its enclave model **only** to write the human-readable summary that stays inside the enclave. The model never produces numbers.
 
@@ -267,10 +267,10 @@ Projected finish day 57 ≤ 62 → **0 days at risk**. The run ends with "no rec
 
 | Operation | Implementation | Idempotency |
 |---|---|---|
-| Seed Cosmos DB | `infra/hooks/postprovision.py` → `store.reseed()` with `CosmosStore` (deployer identity, data-plane role assigned by Bicep) | `replace_all` upserts the seed and deletes extra documents in operational containers |
-| Upload enclave documents | postprovision → `azure-storage-blob` (deployer has *Storage Blob Data Contributor* on the enclave account) | Overwrite |
-| Create and load the search index | postprovision → `azure-search-documents` `SearchIndexClient.create_or_update_index` + `merge_or_upload_documents` | Create-or-update |
-| Ledger schema and DB users | postprovision → `mssql-python` with an Entra token; `CREATE USER [<name>] WITH SID = <client-id bytes>, TYPE = E` if missing; `GRANT SELECT, INSERT ON ledger.ScheduleLedger` | `IF NOT EXISTS` guards |
+| Seed Cosmos DB | Tower seeding job (`infra/hooks/postdeploy.py` starts it) → `store.reseed()` with `CosmosStore` (`id-seed-tower`, data-plane role assigned by Bicep, through the tower network security perimeter) | `replace_all` upserts the seed and deletes extra documents in operational containers |
+| Upload enclave documents | Enclave seeding job → `azure-storage-blob` (`id-seed-enclave` has *Storage Blob Data Contributor* on the enclave account; through the enclave network security perimeter). The hook passes the files of `data/enclave` per execution | Overwrite |
+| Create and load the search index | `infra/hooks/postprovision.py` → `azure-search-documents` `SearchIndexClient.create_or_update_index` + `merge_or_upload_documents` (deployer identity; AI Search is public, Entra only) | Create-or-update |
+| Ledger schema and DB users | Tower seeding job → `mssql-python` with an Entra token of `id-seed-tower` (server administrator); `CREATE USER [<name>] WITH SID = <client-id bytes>, TYPE = E` if missing; `GRANT SELECT, INSERT ON ledger.ScheduleLedger` | `IF NOT EXISTS` guards |
 | Reset (demo) | Commit API `POST /api/reset` (Planner) → `store.reseed()`; ledger, proposals and runs are kept | Always restores the baseline |
 | Local reset | `python scripts/run_local.py --reset` → `LocalJsonStore.reset()` | Deletes `.local/state/*.json` |
 

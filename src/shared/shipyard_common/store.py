@@ -171,15 +171,29 @@ class CosmosStore:
     """Cosmos DB NoSQL with Microsoft Entra authentication (local auth is disabled, SEC-01)."""
 
     def __init__(self, endpoint: str, database: str, agent: str | None = None, token_credential: Any = None) -> None:
-        from azure.cosmos import CosmosClient
+        self._endpoint = endpoint
+        self._database = database
+        self._agent = agent
+        self._token_credential = token_credential
+        self._db: Any = None
+        self._lock = threading.Lock()
 
-        self._client = CosmosClient(endpoint, credential=token_credential or credential(agent))
-        self._db = self._client.get_database_client(database)
+    def _database_client(self) -> Any:
+        # CosmosClient contacts the account when it is created. Creating it on first use lets services start (and
+        # answer /healthz) while data-plane role assignments are still propagating after `azd provision`.
+        if self._db is None:
+            with self._lock:
+                if self._db is None:
+                    from azure.cosmos import CosmosClient
+
+                    client = CosmosClient(self._endpoint, credential=self._token_credential or credential(self._agent))
+                    self._db = client.get_database_client(self._database)
+        return self._db
 
     def _container(self, container: str) -> Any:
         if container not in CONTAINERS:
             raise KeyError(f"Unknown container {container!r}")
-        return self._db.get_container_client(container)
+        return self._database_client().get_container_client(container)
 
     def list(self, container: str, where: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         clauses, params = [], []

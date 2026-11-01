@@ -1,5 +1,6 @@
 {
   "description": "Partner boundary allowlist (SEC-06). Enforced by API Management (infra/modules/tower/apim.bicep loads this file) and mirrored by shipyard_common.allowlist for unit tests. Change both together.",
+  "jsonRpcFields": ["jsonrpc", "id", "method", "params"],
   "jsonRpcMethods": ["SendMessage", "GetTask"],
   "paramsFields": ["message", "configuration", "id", "historyLength"],
   "messageFields": ["messageId", "contextId", "taskId", "role", "parts"],

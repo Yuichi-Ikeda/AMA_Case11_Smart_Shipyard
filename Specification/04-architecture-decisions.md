@@ -91,7 +91,7 @@ Format: context → decision → consequences. Status values: *Accepted*, *Super
 
 **Status:** Accepted
 
-**Decision.** One serverless account with `disableLocalAuth: true` and one database `shipyard`. Containers and partition keys are defined in `store.CONTAINERS` and mirrored in Bicep, which creates every container (data-plane RBAC cannot create containers). The four agent identities get **no** Cosmos DB role: they read yard data only through the read-only MCP yard tools. The Orchestrator identity gets *Data Contributor* scoped to the `proposals`, `runs` and `checkpoints` containers only, and passes an existing container client to `CosmosCheckpointStorage`. The Commit API gets *Data Contributor* on the database (it applies schedules, writes permits and reseeds). Yard tools get *Data Reader* on the database. The deployer gets *Data Contributor* for seeding.
+**Decision.** One serverless account with `disableLocalAuth: true` and one database `shipyard`. Containers and partition keys are defined in `store.CONTAINERS` and mirrored in Bicep, which creates every container (data-plane RBAC cannot create containers). The four agent identities get **no** Cosmos DB role: they read yard data only through the read-only MCP yard tools. The Orchestrator identity gets *Data Contributor* scoped to the `proposals`, `runs` and `checkpoints` containers only, and passes an existing container client to `CosmosCheckpointStorage`. The Commit API gets *Data Contributor* on the database (it applies schedules, writes permits and reseeds). Yard tools get *Data Reader* on the database. The tower seeding job identity (`id-seed-tower`) gets *Data Contributor* for seeding; the deployer gets no data-plane role ([ADR-16](#adr-16)).
 
 **Consequences.** Every yard-data read by an agent is a visible, attributable MCP tool call (`tool.call` events). The Orchestrator cannot change schedules or permits even if its code is compromised.
 
@@ -146,3 +146,34 @@ Format: context → decision → consequences. Status values: *Accepted*, *Super
 **Status:** Accepted
 
 **Decision.** The UI container serves a dependency-free static SPA (HTML, CSS, vanilla JavaScript, MSAL.js vendored from npm at image build time) and a FastAPI BFF. The BFF holds the OBO logic, proxies SSE from the internal Orchestrator, and serves runtime configuration (`/api/config`). SSE is consumed with `fetch()` streaming, so the `Authorization` header can be sent.
+
+<a id="adr-16"></a>
+## ADR-16 — Private data services: private endpoints for the function apps, network security perimeters for the Container Apps
+
+**Status:** Accepted
+
+**Context.** Tenants commonly enforce private PaaS access with Azure Policy. A *Modify* policy, for example, sets `publicNetworkAccess` to `Disabled` on SQL servers, storage accounts, Key Vaults and Cosmos DB accounts unless the value is `Disabled` or `SecuredByPerimeter`. With public endpoints, such a policy breaks the deployment (SQL firewall rules can no longer be created) and every data-plane call from the apps and from the deployer's machine. The same tenants often make public IP addresses unusable: an *Append* policy adds IP tags to every public IP, which needs the approval-gated subscription feature `Microsoft.Network/AllowBringYourOwnPublicIpAddress`. A Container Apps environment in a virtual network creates such a public IP for outbound traffic, so it can't be created there.
+
+**Decision.**
+
+1. Cosmos DB, the SQL server, Key Vault and the enclave storage set `publicNetworkAccess: SecuredByPerimeter`. Each zone has a network security perimeter (`nsp-tower`, `nsp-enclave`) that associates them in enforced mode and whose only inbound rule admits managed identities of the subscription ([08 §3.10](08-infrastructure.md#310-networking)). The Functions host storage sets `publicNetworkAccess: Disabled`. The SQL server has no firewall rule.
+2. The two Flex Consumption apps use virtual network integration with `vnet-tower` and reach the Functions host storage, Cosmos DB and SQL through private endpoints with private DNS zones. Flex Consumption needs no public IP.
+3. No Container Apps environment joins a network. The orchestrator, the design agent and the seeding jobs reach the data services through the perimeters with their managed identities, and Azure RBAC decides what each identity may do.
+4. Two manually triggered Container Apps jobs with their own identities (`id-seed-tower`, `id-seed-enclave`) seed Cosmos DB, the SQL ledger and the enclave storage ([08 §3.11](08-infrastructure.md#311-data-seeding-jobs)). The `data-seed` postdeploy hook starts them after `azd deploy`. `id-seed-tower` is the SQL server's Microsoft Entra administrator. The deployer keeps no data-plane role on these services.
+5. The enclave documents never enter an image or a build context: the hook passes them to one execution of the enclave job.
+6. AI Search, Foundry, Container Registry and API Management stay public with Entra or key authentication. The partner environment has no network.
+
+**Alternatives considered.**
+
+- Private endpoints for every caller, with the tower and enclave Container Apps environments in virtual networks: provisioning fails with `SubscriptionNotRegisteredForFeature` where public IPs are tagged, and the feature registration needs approval.
+- App Service (Web App for Containers) with virtual network integration for the container workloads: needs App Service plan quota, which subscriptions may not have, and replaces the Container Apps environments, internal ingress and jobs.
+- A policy exemption or the policy's opt-out tag with public endpoints: depends on the tenant's policy owner and weakens the data plane.
+
+**Consequences.**
+
+- `azd up` works unchanged in tenants that enforce private data services and tag public IPs, without exemptions, opt-out tags or feature registrations.
+- Only managed identities of the subscription pass the perimeters. The deployer's machine and every other caller get HTTP 403 (SQL: login error 42118) even with a valid token.
+- Seeding needs no client IP firewall rule and no data-plane role for the deployer. A seeding failure is diagnosed in the job's execution history, and re-running the postdeploy hook repeats it idempotently.
+- Network security perimeter support is in public preview for Cosmos DB and Azure SQL Database (generally available for Storage and Key Vault), so its behaviour may still change.
+- Additional cost: five private endpoints and five private DNS zones (about USD 40/month in total). The perimeters have no charge.
+- Production extensions, such as hub-spoke networking, Azure Firewall egress control and private endpoints for the AI services, AI Search, Container Registry and API Management, remain out of scope (01 §4).
