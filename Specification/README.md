@@ -41,8 +41,8 @@ The `.github` folder contains the assets that let GitHub Copilot (or a human) im
 |---|---|---|
 | Repository instructions | `.github/copilot-instructions.md` | Always-on rules (spec-first, layout, commands) |
 | Path instructions | `.github/instructions/*.instructions.md` | Rules for Bicep, Python, specifications and tests |
-| Custom agents | `.github/agents/*.agent.md` | `spec-architect`, `infra-engineer`, `agent-developer`, `platform-developer`, `validator` |
-| Skills | `.github/skills/*/SKILL.md` + scripts | Validate Bicep, run tests, seed data, run the local demo, deploy with azd, check traceability |
+| Custom agents | `.github/agents/*.agent.md` | `spec-architect` (specifications), `infra-engineer` (Bicep, azd, hooks), `agent-developer` (orchestrator, agents, solver, decision core), `platform-developer` (UI, function apps, seeding, shared platform modules), `validator` (read-only validation) |
+| Skills | `.github/skills/*/SKILL.md` + scripts | `run-tests` (`ci_gates.py` runs the CI gates locally), `validate-bicep`, `check-traceability`, `run-local-demo`, `seed-data`, `deploy-with-azd`, `update-model-deployments` |
 | CI | `.github/workflows/ci.yml` | Lint, Bicep build, unit/integration tests, traceability |
 
 See [13-implementation-plan.md](13-implementation-plan.md) for which agent owns which phase.
