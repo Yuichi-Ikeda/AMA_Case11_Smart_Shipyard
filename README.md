@@ -23,6 +23,7 @@ Production-planning agents keep a living yard schedule across docks, blocks and 
 | `Specification/` | Implementation specification of the live demo |
 | `azure.yaml`, `infra/` | azd template: Bicep infrastructure and the hooks that load the mock data |
 | `src/`, `data/` | Python services and agents; synthetic mock data |
+| `.github/copilot-instructions.md`, `.github/instructions/`, `.github/agents/`, `.github/skills/` | Copilot instructions, custom agents and skills for spec-driven development and validation |
 | `evals/`, `scripts/`, `tests/`, `.github/workflows/ci.yml` | Evaluations, local runner, rehearsal, tests and CI |
 
 Open the `.drawio` files with draw.io Desktop, the Draw.io Integration extension for Visual Studio Code, or app.diagrams.net.
@@ -211,12 +212,13 @@ python scripts/run_local.py --serve --reset                         # every serv
 
 ### Tests and quality gates
 
-The same gates run in CI (`.github/workflows/ci.yml`):
+The same gates run in CI (`.github/workflows/ci.yml`). `python .github/skills/run-tests/scripts/ci_gates.py` runs all of them locally, in the CI order and environment, on Windows, macOS and Linux (`--only`, `--skip`, `--fail-fast`, `--quiet`, `--fix` and `--list`):
 
 ```bash
 ruff check . && ruff format --check .
 python -m pytest                                  # unit, golden-scenario, integration and infrastructure tests
 python scripts/spec_traceability.py --strict      # every requirement is covered by a test (Specification/02)
+python -m evals.run_evals                         # the evaluation set, offline and in-process
 bicep build infra/main.bicep --stdout > /dev/null && bicep lint infra/main.bicep
 ```
 
