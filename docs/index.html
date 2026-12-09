@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Follow a shipyard design change through an Azure control tower, from a confidential drawing to three recovery options and a planner's decision.">
+  <title>Recovering dock time with AI agents on Azure</title>
+  <style>
+    body { margin: 0; color: #172f3b; background: #fff; font: 1.1rem/1.65 system-ui, sans-serif; }
+    main { max-width: 48rem; margin: auto; padding: 2rem 1.25rem 4rem; }
+    header { border-top: 0.3rem solid #086477; }
+    h1, h2 { line-height: 1.18; text-wrap: balance; }
+    h1 { margin: 0.4em 0; font-size: clamp(2.1rem, 5vw, 3.5rem); }
+    h2 { margin: 1.7em 0 0.5em; font-size: 1.6rem; }
+    .eyebrow, figcaption, caption { color: #365766; font-size: 0.95rem; }
+    .lead { font-size: 1.25rem; }
+    a { color: #005a94; text-underline-offset: 0.15em; }
+    figure { margin: 1.5rem 0; }
+    figure img { display: block; width: 100%; height: auto; }
+    figcaption, caption { padding: 0.5rem 0; text-align: left; }
+    li + li { margin-top: 0.65rem; }
+    .table-scroll, pre { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: 0.55rem; border-bottom: 1px solid #c4d2d7; text-align: right; }
+    th:first-child { text-align: left; }
+    thead { background: #e8f2f4; }
+    pre { padding: 0.9rem; background: #f0f5f6; }
+    footer { margin-top: 2rem; border-top: 1px solid #c4d2d7; }
+  </style>
+</head>
+<body>
+<main>
+  <article>
+    <header>
+      <p class="eyebrow">Reference architecture · Shipbuilding</p>
+      <h1>Recovering dock time with AI agents on Azure</h1>
+      <p class="lead">A shipowner asks for a dual-fuel engine change. Of the three recovery plans on the table,
+        only one delivers on time, and it moves another hull’s dock booking. Is that a trade the planner should make?</p>
+    </header>
+
+    <p>A dock slot is a promise to more than one shipowner. Changing an engine-room block changes when a crane
+      can lift it, when a welding crew can join it and when a painting contractor can start. At the scale of the
+      <a href="https://github.com/Yuichi-Ikeda/AMA_Case11_Smart_Shipyard/blob/main/Case11_Smart_Shipyard.md">shipyard case study</a>,
+      a planner has to coordinate work across 200 subcontractors. Sending everyone the revised drawings would
+      disclose the owner’s design without answering the question each contractor actually has: when is my work needed?</p>
+    <p>The Smart Shipyard project takes a different approach. Agents exchange the few facts needed to replan,
+      a constraint solver works out the dates, and a planner decides which commitments to change. Its Azure demo
+      follows one synthetic hull, <strong>H-2601</strong>, so we can inspect that decision all the way to the ledger.</p>
+
+    <h2>Put the analysis where the data lives</h2>
+    <p>In the yard-wide reference design, the manufacturing execution system tracks actual work and the 4D planning
+      system owns the schedule. Yard events feed a shared control tower through Azure Event Hubs. The tower needs
+      to know how long a change will take, not how the engine is built. Drawings stay in a per-client enclave;
+      workforce records and certification checks stay in the yard’s country. A subcontractor sees its work package,
+      not the workforce roster or another bidder’s offer.</p>
+
+    <figure>
+      <a href="../Architecture/Case11_Smart_Shipyard_Azure_Architecture.png">
+        <img src="../Architecture/Case11_Smart_Shipyard_Azure_Architecture.png" width="2362" height="1483"
+             alt="Full-size reference architecture: a shared Azure control tower connects yard systems, client design enclaves, in-country workforce services and external subcontractors.">
+      </a>
+      <figcaption>Figure 1. The production reference design separates the places where data can be read from
+        the place where a planner can change the schedule. Select the diagram to see it at full size.</figcaption>
+    </figure>
+
+    <p>Read the autonomy levels in the diagram as limits on a particular decision. L2 agents recommend a schedule
+      or assess delivery risk. L3 agents can negotiate within a contract or sequence work within safety rules.
+      L4 lets the design agent analyze a change without waiting for approval, but gives it no right to edit a drawing.</p>
+
+    <p>The <a href="https://github.com/Yuichi-Ikeda/AMA_Case11_Smart_Shipyard/blob/main/Architecture/Case11_Demo_Scenario_Azure_Architecture.png">deployable demo</a>
+      reduces that design to three resource groups in one region: the client enclave, the control tower and a
+      sandbox with three scripted subcontractors. It simulates the yard systems; it does not deploy the multi-country
+      workforce or the event-streaming estate. A Microsoft Agent Framework workflow runs on Azure Container Apps.
+      Four tower agents share that process to avoid a network hop at each handoff, but use distinct managed identities.
+      A fifth agent reads the owner’s change order inside the enclave.</p>
+
+    <h2>Follow change order CO-117</h2>
+    <p>The enclave’s Design-Change Impact Agent reads the synthetic design extracts from Azure Blob Storage.
+      Back comes an <em>impact delta</em>: seven extra days of block fabrication, three of engine-room welding and
+      eight of quay outfitting, identified by activity and dock need. No drawing or design narrative accompanies
+      the reply. The Delivery Risk Agent projects those changes through the schedule rather than simply adding
+      eighteen days. The result is <strong>11 days late</strong>. At the scenario’s assumed USD 0.7–1.4 million
+      per late day, the exposure is USD 7.7–15.4 million, not a measured loss.</p>
+    <p>With delivery at risk, the workflow asks two questions in parallel:</p>
+    <ul>
+      <li><strong>Which partners can move?</strong> The Subcontractor Negotiation Agent sends work-package requests
+        over the Agent2Agent (A2A) protocol. Azure API Management limits the fields that leave the tower. The welder
+        accepts; the painter counters with a shorter job at an 8% premium (USD 96,000), within contract. The
+        outfitter asks for 35% more and includes an instruction in its note. The contract check rejects the offer
+        and screening keeps the flagged text out of model prompts. An offer is evidence, not an instruction.</li>
+      <li><strong>Can the crew do the work?</strong> The Skill &amp; Safety Sequencing Agent reads the roster and
+        permits through Model Context Protocol (MCP) tools hosted on Azure Functions. The engine-room hot-work
+        permit expires on November 27, 2026. Welding from November 28 is on hold pending a valid permit. The
+        agent can attach that precondition to a plan; only a named safety officer can issue the permit.</li>
+    </ul>
+
+    <h2>Why recovering eight days outranks recovering eleven</h2>
+    <p>The Yard Schedule Agent sends the activity dependencies, crane and crew constraints, and compliant partner
+      terms to an OR-Tools CP-SAT solver. The Delivery Risk Agent ranks the feasible strategies. Microsoft Foundry
+      models turn the computed facts into a briefing; they do not choose a date, price an offer or rank a plan.
+      Substituting offline narration templates therefore leaves the following results unchanged.</p>
+
+    <div class="table-scroll" role="region" aria-label="CO-117 recovery comparison" tabindex="0">
+      <table>
+        <caption>Recovery options from the synthetic CO-117 baseline. Dock adherence is the share of the six
+          other-hull bookings left unchanged.</caption>
+        <thead>
+          <tr><th scope="col">Rank and strategy</th><th scope="col">Days recovered</th><th scope="col">Days late</th><th scope="col">Added cost (USD)</th><th scope="col">Dock adherence</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">1. Resequence with overtime</th><td>8</td><td>3</td><td>336,000</td><td>100%</td></tr>
+          <tr><th scope="row">2. Swap docks</th><td>11</td><td>0</td><td>490,000</td><td>83.3%</td></tr>
+          <tr><th scope="row">3. Resequence without extra spend</th><td>5</td><td>6</td><td>0</td><td>100%</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The first option buys two days of overtime for USD 240,000 and takes the painter’s USD 96,000 counteroffer.
+      The dock swap recovers three more days, worth USD 3.15 million at the ranking model’s midpoint. But it moves
+      hull H-2603’s keel-laying booking. The USD 3.5 million penalty for that disruption alone outweighs the
+      three extra days; it is a ranking assumption, not an invoice.
+      The fastest option for one owner is not the highest-value option for the yard. A planner can challenge that
+      assumption by inspecting the affected booking and the <a href="https://github.com/Yuichi-Ikeda/AMA_Case11_Smart_Shipyard/blob/main/Specification/05-data-model-and-mock-data.md#8-golden-scenario-numbers">scenario figures</a>,
+      rather than debating a model’s prose.</p>
+
+    <h2>Make approval a separate write path</h2>
+    <p>The workflow saves the proposal and its checkpoint in Azure Cosmos DB and waits. On approval, the control
+      tower UI obtains a delegated Microsoft Entra token on behalf of the planner. The Schedule Commit API on
+      Azure Functions requires both the planner role and the delegated schedule-commit scope; an agent’s app-only
+      token cannot substitute. Choosing the first option updates the schedule and turns H-2601 from red to amber:
+      three late days remain. It does <em>not</em> release the hot-work hold.</p>
+    <p>An append-only ledger in Azure SQL Database records the proposal, approval and commit under one run ID.
+      A rejection records the decision without changing the schedule. That distinction matters when the next shift
+      asks why the dock booking stayed put: they can trace what was proposed and who decided, not just read the
+      latest date on a dashboard.</p>
+
+    <h2>Try the decision yourself</h2>
+    <p>Follow the <a href="https://github.com/Yuichi-Ikeda/AMA_Case11_Smart_Shipyard#run-locally-no-azure">local setup instructions</a>
+      for Python 3.12. From the repository root, start with the seeded schedule and stop at the planner’s decision:</p>
+    <pre><code>python scripts/run_local.py --reset --change-order CO-117</code></pre>
+    <p>Compare the bookings before choosing an option. The runner prints the command to resume the same run.
+      For a useful contrast, reset and select CO-119: spare time in the schedule absorbs that change, so the
+      workflow never calls the partners or asks for approval.</p>
+    <p>The local run uses development sign-in and needs no Azure account. To exercise the Entra approval and
+      SQL ledger paths on Azure, follow the <a href="https://github.com/Yuichi-Ikeda/AMA_Case11_Smart_Shipyard#live-demo-deploy-and-run">deployment and teardown guide</a>.
+      The case study targets a ten-point gain in dock adherence and a 15% reduction in subcontractor idle and
+      overtime costs. Those are targets, not demo results. In a pilot, count the bookings displaced as well as the
+      days recovered: an on-time delivery for one owner can still be a loss for the yard.</p>
+
+    <footer>
+      <p>Related reading: <a href="https://techcommunity.microsoft.com/blog/azurearchitectureblog/running-green-hydrogen-export-plants-with-ai-agents-on-azure/4576731">Running green hydrogen export plants with AI agents on Azure</a>
+        explores the boundary between optimization and authority in a different industry.</p>
+    </footer>
+  </article>
+</main>
+</body>
+</html>
