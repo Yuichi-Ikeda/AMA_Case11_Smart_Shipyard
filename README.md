@@ -16,6 +16,7 @@ Production-planning agents keep a living yard schedule across docks, blocks and 
 
 | File | Contents |
 |---|---|
+| [Recovering dock time with AI agents on Azure](docs/index.html) | Azure Architecture Blog article draft. Open the HTML file from a checkout to read it with the architecture diagram. |
 | `Architecture/Case11_Smart_Shipyard_Azure_Architecture.drawio` | Architecture diagram with English labels (the subject of this README) |
 | `Architecture/Case11_Demo_Scenario_Azure_Architecture.drawio` | The live-demo subset that this repository implements |
 | `README.md` | This document |
