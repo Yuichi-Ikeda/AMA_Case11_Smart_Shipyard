@@ -16,7 +16,7 @@ Production-planning agents keep a living yard schedule across docks, blocks and 
 
 | File | Contents |
 |---|---|
-| [Recovering dock time with AI agents on Azure](docs/index.html) | Azure Architecture Blog article draft. Open the HTML file from a checkout to read it with the architecture diagram. |
+| [Recovering dock time with AI agents on Azure](docs/index.html) | Azure Architecture Blog article draft, [published on GitHub Pages](https://yuichi-ikeda.github.io/AMA_Case11_Smart_Shipyard/). The HTML and its image in `docs/assets/` also work from a checkout. |
 | `Architecture/Case11_Smart_Shipyard_Azure_Architecture.drawio` | Architecture diagram with English labels (the subject of this README) |
 | `Architecture/Case11_Demo_Scenario_Azure_Architecture.drawio` | The live-demo subset that this repository implements |
 | `README.md` | This document |
@@ -28,6 +28,8 @@ Production-planning agents keep a living yard schedule across docks, blocks and 
 | `evals/`, `scripts/`, `tests/`, `.github/workflows/ci.yml` | Evaluations, local runner, rehearsal, tests and CI |
 
 Open the `.drawio` files with draw.io Desktop, the Draw.io Integration extension for Visual Studio Code, or app.diagrams.net.
+
+GitHub Pages publishes the `docs/` folder. When updating the reference architecture PNG in `Architecture/`, also update its published copy in `docs/assets/`.
 
 ## Live demo: deploy and run
 
